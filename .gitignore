@@ -34,3 +34,17 @@ Thumbs.db
 __pycache__/
 *.pyc
 python/
+
+# Streamlit / secretos de producción (NUNCA subir a GitHub)
+.streamlit/secrets.toml
+
+# Entornos virtuales de Python
+.venv/
+venv/
+env/
+
+# Base de datos local de demo
+*.db
+prode.db
+*.sqlite
+*.sqlite3
