@@ -1,0 +1,18 @@
+# Secretos y variables de entorno (NUNCA subir a GitHub)
+.streamlit/secrets.toml
+.env
+.env.*
+
+# Entorno virtual y caché de Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# Bases de datos locales y logs
+prode.db
+*.db
+*.db-journal
+*.log
