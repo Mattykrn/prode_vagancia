@@ -1,11 +1,11 @@
 """
-app.py — El Potrero Prode ⚽ (Auth Clásica + Supabase PostgreSQL + TheSportsDB + UI Futbolera)
+app.py — El Potrero Prode ⚽ (Auth Clásica + Supabase PostgreSQL + API-Football + UI Futbolera)
 ======================================================================================
 
 Aplicación web en Streamlit lista para Render.com:
   - Registro y login clásico con usuario, contraseña (bcrypt) y código de grupo
   - Conexión a Supabase PostgreSQL (`psycopg2` + `sslmode=require` + `@st.cache_resource`)
-  - Sincronización automática con TheSportsDB (Liga Profesional Argentina) cada 15 min
+  - Sincronización automática con API-Football (Liga Profesional Argentina) cada 15 min
   - Cálculo de puntajes con Pandas (3 pts exacto, 1 pt signo, 0 pts fallo)
   - Diseño oscuro estilo cancha de fútbol
 """
@@ -55,8 +55,10 @@ ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin").strip()
 GROUP_CODE = os.environ.get("GROUP_CODE", "VAGANCIA2024").strip()
 
 TZ_AR = ZoneInfo("America/Argentina/Buenos_Aires")
-URL_THESPORTS_NEXT = "https://www.thesportsdb.com/api/v1/json/3/eventsnextleague.php?id=4333"
-URL_THESPORTS_PAST = "https://www.thesportsdb.com/api/v1/json/3/eventspastleague.php?id=4333"
+API_FOOTBALL_KEY = "8edf973f976ec0ac890bc8333b4dd4f3"
+URL_FOOTBALL = "https://v3.football.api-sports.io/fixtures"
+LEAGUE_ID = 135
+SEASON = 2026
 THROTTLE_MINUTOS = 15
 PUNTOS_EXACTO = 3
 PUNTOS_SIGNO = 1
@@ -371,6 +373,45 @@ def guardar_meta(clave: str, valor: str) -> None:
     )
 
 
+def cargar_partidos_ejemplo() -> None:
+    """Carga 10 partidos de ejemplo si la tabla está vacía."""
+    if leer_meta("ejemplos_cargados"):
+        return
+
+    partidos_ejemplo = [
+        {"id": 1000000001, "fecha_matchday": "Liga Argentina · 01/12 21:00", "equipo_local": "Boca Juniors", "equipo_visitante": "River Plate", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente"},
+        {"id": 1000000002, "fecha_matchday": "Liga Argentina · 02/12 19:30", "equipo_local": "Racing", "equipo_visitante": "Independiente", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente"},
+        {"id": 1000000003, "fecha_matchday": "Liga Argentina · 03/12 20:00", "equipo_local": "San Lorenzo", "equipo_visitante": "Huracán", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente"},
+        {"id": 1000000004, "fecha_matchday": "Liga Argentina · 04/12 21:30", "equipo_local": "Vélez", "equipo_visitante": "Estudiantes", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente"},
+        {"id": 1000000005, "fecha_matchday": "Liga Argentina · 05/12 18:00", "equipo_local": "Lanús", "equipo_visitante": "Banfield", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente"},
+        {"id": 1000000006, "fecha_matchday": "Liga Argentina · 28/11 21:00", "equipo_local": "Boca Juniors", "equipo_visitante": "Racing", "gol_local_real": 2, "gol_visitante_real": 1, "estado": "finalizado"},
+        {"id": 1000000007, "fecha_matchday": "Liga Argentina · 27/11 19:30", "equipo_local": "River Plate", "equipo_visitante": "San Lorenzo", "gol_local_real": 3, "gol_visitante_real": 0, "estado": "finalizado"},
+        {"id": 1000000008, "fecha_matchday": "Liga Argentina · 26/11 20:00", "equipo_local": "Independiente", "equipo_visitante": "Vélez", "gol_local_real": 1, "gol_visitante_real": 1, "estado": "finalizado"},
+        {"id": 1000000009, "fecha_matchday": "Liga Argentina · 25/11 21:30", "equipo_local": "Huracán", "equipo_visitante": "Lanús", "gol_local_real": 0, "gol_visitante_real": 2, "estado": "finalizado"},
+        {"id": 1000000010, "fecha_matchday": "Liga Argentina · 24/11 18:00", "equipo_local": "Estudiantes", "equipo_visitante": "Banfield", "gol_local_real": 2, "gol_visitante_real": 2, "estado": "finalizado"},
+    ]
+
+    for partido in partidos_ejemplo:
+        execute_query(
+            """
+            INSERT INTO partidos (id, fecha_matchday, equipo_local, equipo_visitante, gol_local_real, gol_visitante_real, estado)
+            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            ON CONFLICT (id) DO NOTHING
+            """,
+            (
+                partido["id"],
+                partido["fecha_matchday"],
+                partido["equipo_local"],
+                partido["equipo_visitante"],
+                partido["gol_local_real"],
+                partido["gol_visitante_real"],
+                partido["estado"],
+            ),
+        )
+
+    guardar_meta("ejemplos_cargados", "true")
+
+
 # ---------------------------------------------------------------------------
 # Autenticación clásica (usuario + contraseña bcrypt + código de grupo)
 # ---------------------------------------------------------------------------
@@ -491,7 +532,7 @@ def pantalla_auth() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sincronización TheSportsDB (Liga Profesional Argentina) + Throttle 15 minutos
+# Sincronización API-Football (Liga Profesional Argentina) + Throttle 15 minutos
 # ---------------------------------------------------------------------------
 def _utc_a_hora_ar(utc_iso: str) -> str:
     try:
@@ -545,89 +586,116 @@ def upsert_partidos(registros: list[dict]) -> dict:
     return {"creados": creados, "actualizados": actualizados, "total": len(registros)}
 
 
-def _obtener_eventos_thesportsdb(url: str, origen: str) -> list[dict]:
-    """Obtiene eventos de un endpoint de TheSportsDB con manejo controlado."""
+def _obtener_fixtures_apifootball(params: dict) -> list[dict]:
+    """Obtiene fixtures de API-Football con manejo controlado de errores."""
     try:
         resp = requests.get(
-            url,
-            headers={"User-Agent": "Mozilla/5.0"},
+            URL_FOOTBALL,
+            headers={"x-apisports-key": API_FOOTBALL_KEY},
+            params=params,
             timeout=15,
         )
-        if resp.status_code in (400, 404, 403):
-            st.warning(
-                f"TheSportsDB respondió HTTP {resp.status_code} al consultar {origen}."
-            )
+        if resp.status_code == 429:
+            st.warning("Rate limit API-Football, esperá 1 min")
+            return []
+        if resp.status_code == 401:
+            st.error("API key inválida")
+            return []
+        if resp.status_code in (400, 404):
+            st.warning(f"API-Football respondió HTTP {resp.status_code}.")
             return []
         resp.raise_for_status()
+
         payload = resp.json()
-        eventos = payload.get("events")
-        return eventos if isinstance(eventos, list) else []
+        errores = payload.get("errors")
+        if errores:
+            st.warning(f"API-Football: {errores}")
+            return []
+
+        response = payload.get("response")
+        return response if isinstance(response, list) else []
     except requests.Timeout:
-        st.warning(f"TheSportsDB tardó más de 15 segundos al consultar {origen}.")
+        st.warning("API-Football tardó más de 15 segundos.")
         return []
     except requests.RequestException as e:
-        st.warning(f"No se pudo consultar {origen} en TheSportsDB: {e}")
+        st.warning(f"No se pudo consultar API-Football: {e}")
         return []
     except ValueError:
-        st.warning(f"TheSportsDB devolvió una respuesta inválida al consultar {origen}.")
+        st.warning("API-Football devolvió una respuesta inválida.")
         return []
 
 
-def sincronizar_thesportsdb() -> dict:
-    """Consulta próximos y pasados partidos de TheSportsDB y actualiza Supabase."""
-    eventos: dict[str, dict] = {}
+def sincronizar_apifootball() -> dict:
+    """Consulta partidos próximos y finalizados de API-Football y actualiza Supabase."""
+    fixtures: dict[int, dict] = {}
 
-    for origen, url in (
-        ("próximos partidos", URL_THESPORTS_NEXT),
-        ("partidos pasados", URL_THESPORTS_PAST),
+    for params in (
+        {"league": LEAGUE_ID, "season": SEASON, "next": 15},
+        {"league": LEAGUE_ID, "season": SEASON, "last": 15},
     ):
-        for ev in _obtener_eventos_thesportsdb(url, origen):
-            id_evento = ev.get("idEvent")
-            if id_evento is not None:
-                eventos[str(id_evento)] = ev
+        for fixture in _obtener_fixtures_apifootball(params):
+            fixture_data = fixture.get("fixture") or {}
+            fixture_id = fixture_data.get("id")
+            if fixture_id is not None:
+                fixtures[int(fixture_id)] = fixture
 
     registros: list[dict] = []
-    for ev in eventos.values():
+    estados_saltar = {
+        "1H", "2H", "HT", "ET", "P", "LIVE", "IN", "SUSP",
+        "INT", "ABD", "AWD", "CANC", "POST", "FOU",
+    }
+
+    for fixture in fixtures.values():
+        fixture_data = fixture.get("fixture") or {}
+        fixture_id = fixture_data.get("id")
+        status = fixture_data.get("status") or {}
+        status_short = str(status.get("short") or "").strip().upper()
+        if status_short in estados_saltar:
+            continue
+
+        teams = fixture.get("teams") or {}
+        equipo_local = str((teams.get("home") or {}).get("name") or "").strip()
+        equipo_visitante = str((teams.get("away") or {}).get("name") or "").strip()
+        if fixture_id is None or not equipo_local or not equipo_visitante:
+            continue
+
+        goals = fixture.get("goals") or {}
+        gol_local = goals.get("home")
+        gol_visitante = goals.get("away")
+
+        if status_short in ("FT", "AET", "PEN"):
+            estado = "finalizado"
+        elif status_short in ("NS", "TBD"):
+            estado = "pendiente"
+        else:
+            continue
+
+        fecha_utc = fixture_data.get("date")
         try:
-            id_evento = int(ev["idEvent"])
-        except (KeyError, TypeError, ValueError):
-            continue
+            fecha_dt = datetime.fromisoformat(str(fecha_utc).replace("Z", "+00:00"))
+            fecha_matchday = (
+                f"Liga Argentina · {fecha_dt.astimezone(TZ_AR):%d/%m %H:%M}"
+            )
+        except (TypeError, ValueError):
+            fecha_matchday = "Liga Argentina"
 
-        date_event = str(ev.get("dateEvent") or "").strip()
-        str_time = str(ev.get("strTime") or "").strip()
-        hora = str_time[:5] if str_time else ""
-        fecha_matchday = f"Liga Argentina · {date_event} {hora}".strip()
-
-        def parse_score(valor) -> int | None:
-            if valor in (None, ""):
-                return None
-            try:
-                return int(valor)
-            except (TypeError, ValueError):
-                return None
-
-        gol_local = parse_score(ev.get("intHomeScore"))
-        gol_visitante = parse_score(ev.get("intAwayScore"))
-        status = str(ev.get("strStatus") or "").strip().upper()
-        estado = (
-            "finalizado"
-            if status == "FT" and gol_local is not None and gol_visitante is not None
-            else "pendiente"
-        )
-
-        equipo_local = str(ev.get("strHomeTeam") or "").strip()
-        equipo_visitante = str(ev.get("strAwayTeam") or "").strip()
-        if not equipo_local or not equipo_visitante:
-            continue
+        try:
+            gol_local_real = int(gol_local) if gol_local is not None else None
+        except (TypeError, ValueError):
+            gol_local_real = None
+        try:
+            gol_visitante_real = int(gol_visitante) if gol_visitante is not None else None
+        except (TypeError, ValueError):
+            gol_visitante_real = None
 
         registros.append(
             {
-                "id": 1_000_000_000 + id_evento,
+                "id": 1_000_000_000 + int(fixture_id),
                 "fecha_matchday": fecha_matchday,
                 "equipo_local": equipo_local,
                 "equipo_visitante": equipo_visitante,
-                "gol_local_real": gol_local,
-                "gol_visitante_real": gol_visitante,
+                "gol_local_real": gol_local_real,
+                "gol_visitante_real": gol_visitante_real,
                 "estado": estado,
             }
         )
@@ -638,16 +706,16 @@ def sincronizar_thesportsdb() -> dict:
 
 
 def auto_sincronizar_con_throttle() -> None:
-    """Sincroniza desde TheSportsDB si pasaron >= 15 min desde la última actualización."""
+    """Sincroniza desde API-Football si pasaron >= 15 min desde la última actualización."""
     try:
         ultima_str = leer_meta("last_sync_utc")
         if ultima_str:
             ultima = datetime.fromisoformat(ultima_str)
             if datetime.now(timezone.utc) - ultima < timedelta(minutes=THROTTLE_MINUTOS):
                 return
-        sincronizar_thesportsdb()
+        sincronizar_apifootball()
     except Exception as e:
-        st.session_state["sync_warning"] = f"No se pudo sincronizar con TheSportsDB: {e}"
+        st.session_state["sync_warning"] = f"No se pudo sincronizar con API-Football: {e}"
 
 
 # ---------------------------------------------------------------------------
@@ -724,7 +792,7 @@ def render_sidebar(username: str) -> None:
         if ultima_str := leer_meta("last_sync_utc"):
             try:
                 dt_ar = datetime.fromisoformat(ultima_str).astimezone(TZ_AR)
-                st.caption(f"Última actualización TheSportsDB: {dt_ar:%d/%m %H:%M} ART")
+                st.caption(f"Última actualización API-Football: {dt_ar:%d/%m %H:%M} ART")
             except ValueError:
                 pass
 
@@ -732,14 +800,14 @@ def render_sidebar(username: str) -> None:
             st.warning(warn)
 
         if username.lower() == ADMIN_USERNAME.lower():
-            if st.button("🔄 Forzar actualización TheSportsDB", key="btn_admin_sync", width="stretch"):
+            if st.button("🔄 Forzar actualización API-Football", key="btn_admin_sync", width="stretch"):
                 try:
-                    with st.spinner("Actualizando partidos y resultados desde TheSportsDB..."):
-                        res = sincronizar_thesportsdb()
+                    with st.spinner("Actualizando partidos y resultados desde API-Football..."):
+                        res = sincronizar_apifootball()
                     st.success(f"⚽ {res['creados']} nuevos · {res['actualizados']} actualizados.")
                     st.rerun()
                 except Exception as e:
-                    st.warning(f"No se pudo sincronizar con TheSportsDB: {e}")
+                    st.warning(f"No se pudo sincronizar con API-Football: {e}")
 
         stats = leer_df("SELECT estado, COUNT(*) AS cantidad FROM partidos GROUP BY estado")
         conteo = dict(zip(stats["estado"], stats["cantidad"])) if not stats.empty else {}
@@ -761,7 +829,7 @@ def tab_mis_pronosticos(username: str) -> None:
     if pendientes.empty:
         with st.container(border=True, key="card_sin_partidos"):
             st.info(
-                "No hay partidos pendientes en este momento. La app actualiza el fixture desde TheSportsDB automáticamente cada 15 minutos.",
+                "No hay partidos pendientes en este momento. La app actualiza el fixture desde API-Football automáticamente cada 15 minutos.",
                 icon=":material/sports_soccer:",
             )
         return
@@ -890,6 +958,7 @@ def main() -> None:
     render_header()
     validar_database_url()
     inicializar_db()
+    cargar_partidos_ejemplo()
 
     if not st.session_state.get("logged_in"):
         pantalla_auth()
