@@ -1,11 +1,11 @@
 """
-app.py — El Potrero Prode ⚽ (Auth Clásica + Supabase PostgreSQL + ESPN + UI Futbolera)
+app.py — El Potrero Prode ⚽ (Auth Clásica + Supabase PostgreSQL + TheSportsDB + UI Futbolera)
 ======================================================================================
 
 Aplicación web en Streamlit lista para Render.com:
   - Registro y login clásico con usuario, contraseña (bcrypt) y código de grupo
   - Conexión a Supabase PostgreSQL (`psycopg2` + `sslmode=require` + `@st.cache_resource`)
-  - Sincronización automática con la API de ESPN (Liga Profesional Argentina) cada 15 min
+  - Sincronización automática con TheSportsDB (Liga Profesional Argentina) cada 15 min
   - Cálculo de puntajes con Pandas (3 pts exacto, 1 pt signo, 0 pts fallo)
   - Diseño oscuro estilo cancha de fútbol
 """
@@ -55,9 +55,8 @@ ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin").strip()
 GROUP_CODE = os.environ.get("GROUP_CODE", "VAGANCIA2024").strip()
 
 TZ_AR = ZoneInfo("America/Argentina/Buenos_Aires")
-URL_ESPN_LIGA_ARG = (
-    "https://site.api.espn.com/apis/site/v2/sports/soccer/arg.1/scoreboard"
-)
+URL_THESPORTS_NEXT = "https://www.thesportsdb.com/api/v1/json/3/eventsnextleague.php?id=4333"
+URL_THESPORTS_PAST = "https://www.thesportsdb.com/api/v1/json/3/eventspastleague.php?id=4333"
 THROTTLE_MINUTOS = 15
 PUNTOS_EXACTO = 3
 PUNTOS_SIGNO = 1
@@ -492,7 +491,7 @@ def pantalla_auth() -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sincronización ESPN (Liga Profesional Argentina) + Throttle 15 minutos
+# Sincronización TheSportsDB (Liga Profesional Argentina) + Throttle 15 minutos
 # ---------------------------------------------------------------------------
 def _utc_a_hora_ar(utc_iso: str) -> str:
     try:
@@ -546,57 +545,90 @@ def upsert_partidos(registros: list[dict]) -> dict:
     return {"creados": creados, "actualizados": actualizados, "total": len(registros)}
 
 
-def sincronizar_espn(dias_atras: int = 10, dias_adelante: int = 14) -> dict:
-    """Consulta la API pública de ESPN (arg.1) y actualiza partidos en Supabase."""
-    hoy = datetime.now(TZ_AR).date()
-    rango = f"{(hoy - timedelta(days=dias_atras)):%Y%m%d}-{(hoy + timedelta(days=dias_adelante)):%Y%m%d}"
-
+def _obtener_eventos_thesportsdb(url: str, origen: str) -> list[dict]:
+    """Obtiene eventos de un endpoint de TheSportsDB con manejo controlado."""
     try:
         resp = requests.get(
-            URL_ESPN_LIGA_ARG,
-            params={"dates": rango},
+            url,
             headers={"User-Agent": "Mozilla/5.0"},
-            timeout=12,
+            timeout=15,
         )
+        if resp.status_code in (400, 404, 403):
+            st.warning(
+                f"TheSportsDB respondió HTTP {resp.status_code} al consultar {origen}."
+            )
+            return []
         resp.raise_for_status()
-        eventos = resp.json().get("events", [])
+        payload = resp.json()
+        eventos = payload.get("events")
+        return eventos if isinstance(eventos, list) else []
+    except requests.Timeout:
+        st.warning(f"TheSportsDB tardó más de 15 segundos al consultar {origen}.")
+        return []
     except requests.RequestException as e:
-        raise RuntimeError(f"Error consultando ESPN API: {e}") from e
-    except ValueError as e:
-        raise RuntimeError(f"Respuesta inválida de ESPN API: {e}") from e
+        st.warning(f"No se pudo consultar {origen} en TheSportsDB: {e}")
+        return []
+    except ValueError:
+        st.warning(f"TheSportsDB devolvió una respuesta inválida al consultar {origen}.")
+        return []
+
+
+def sincronizar_thesportsdb() -> dict:
+    """Consulta próximos y pasados partidos de TheSportsDB y actualiza Supabase."""
+    eventos: dict[str, dict] = {}
+
+    for origen, url in (
+        ("próximos partidos", URL_THESPORTS_NEXT),
+        ("partidos pasados", URL_THESPORTS_PAST),
+    ):
+        for ev in _obtener_eventos_thesportsdb(url, origen):
+            id_evento = ev.get("idEvent")
+            if id_evento is not None:
+                eventos[str(id_evento)] = ev
 
     registros: list[dict] = []
-    for ev in eventos:
-        comps = ev.get("competitions") or []
-        if not comps:
-            continue
-        comp = comps[0]
-        equipos = comp.get("competitors") or []
-        local = next((c for c in equipos if c.get("homeAway") == "home"), None)
-        visita = next((c for c in equipos if c.get("homeAway") == "away"), None)
-        if not local or not visita:
+    for ev in eventos.values():
+        try:
+            id_evento = int(ev["idEvent"])
+        except (KeyError, TypeError, ValueError):
             continue
 
-        st_type = (comp.get("status") or {}).get("type") or {}
-        state = st_type.get("state")
-        if state == "in":
-            continue
+        date_event = str(ev.get("dateEvent") or "").strip()
+        str_time = str(ev.get("strTime") or "").strip()
+        hora = str_time[:5] if str_time else ""
+        fecha_matchday = f"Liga Argentina · {date_event} {hora}".strip()
 
-        completado = bool(st_type.get("completed")) or state == "post"
-        hora_ar = _utc_a_hora_ar(ev.get("date", ""))
-        fecha_txt = f"Liga Argentina · {hora_ar}" if hora_ar else "Liga Argentina"
+        def parse_score(valor) -> int | None:
+            if valor in (None, ""):
+                return None
+            try:
+                return int(valor)
+            except (TypeError, ValueError):
+                return None
+
+        gol_local = parse_score(ev.get("intHomeScore"))
+        gol_visitante = parse_score(ev.get("intAwayScore"))
+        status = str(ev.get("strStatus") or "").strip().upper()
+        estado = (
+            "finalizado"
+            if status == "FT" and gol_local is not None and gol_visitante is not None
+            else "pendiente"
+        )
+
+        equipo_local = str(ev.get("strHomeTeam") or "").strip()
+        equipo_visitante = str(ev.get("strAwayTeam") or "").strip()
+        if not equipo_local or not equipo_visitante:
+            continue
 
         registros.append(
             {
-                "id": 1_000_000_000 + int(ev["id"]),
-                "fecha_matchday": fecha_txt,
-                "equipo_local": (local.get("team") or {}).get("shortDisplayName")
-                or (local.get("team") or {}).get("displayName", "Local"),
-                "equipo_visitante": (visita.get("team") or {}).get("shortDisplayName")
-                or (visita.get("team") or {}).get("displayName", "Visitante"),
-                "gol_local_real": int(local.get("score", 0)) if completado else None,
-                "gol_visitante_real": int(visita.get("score", 0)) if completado else None,
-                "estado": "finalizado" if completado else "pendiente",
+                "id": 1_000_000_000 + id_evento,
+                "fecha_matchday": fecha_matchday,
+                "equipo_local": equipo_local,
+                "equipo_visitante": equipo_visitante,
+                "gol_local_real": gol_local,
+                "gol_visitante_real": gol_visitante,
+                "estado": estado,
             }
         )
 
@@ -606,16 +638,16 @@ def sincronizar_espn(dias_atras: int = 10, dias_adelante: int = 14) -> dict:
 
 
 def auto_sincronizar_con_throttle() -> None:
-    """Sincroniza desde ESPN si pasaron >= 15 min desde la última actualización."""
+    """Sincroniza desde TheSportsDB si pasaron >= 15 min desde la última actualización."""
     try:
         ultima_str = leer_meta("last_sync_utc")
         if ultima_str:
             ultima = datetime.fromisoformat(ultima_str)
             if datetime.now(timezone.utc) - ultima < timedelta(minutes=THROTTLE_MINUTOS):
                 return
-        sincronizar_espn()
+        sincronizar_thesportsdb()
     except Exception as e:
-        st.session_state["sync_warning"] = f"No se pudo sincronizar con ESPN: {e}"
+        st.session_state["sync_warning"] = f"No se pudo sincronizar con TheSportsDB: {e}"
 
 
 # ---------------------------------------------------------------------------
@@ -692,7 +724,7 @@ def render_sidebar(username: str) -> None:
         if ultima_str := leer_meta("last_sync_utc"):
             try:
                 dt_ar = datetime.fromisoformat(ultima_str).astimezone(TZ_AR)
-                st.caption(f"Última actualización ESPN: {dt_ar:%d/%m %H:%M} ART")
+                st.caption(f"Última actualización TheSportsDB: {dt_ar:%d/%m %H:%M} ART")
             except ValueError:
                 pass
 
@@ -700,14 +732,14 @@ def render_sidebar(username: str) -> None:
             st.warning(warn)
 
         if username.lower() == ADMIN_USERNAME.lower():
-            if st.button("🔄 Forzar actualización ESPN", key="btn_admin_sync", width="stretch"):
+            if st.button("🔄 Forzar actualización TheSportsDB", key="btn_admin_sync", width="stretch"):
                 try:
-                    with st.spinner("Actualizando partidos y resultados desde ESPN..."):
-                        res = sincronizar_espn()
+                    with st.spinner("Actualizando partidos y resultados desde TheSportsDB..."):
+                        res = sincronizar_thesportsdb()
                     st.success(f"⚽ {res['creados']} nuevos · {res['actualizados']} actualizados.")
                     st.rerun()
-                except RuntimeError as e:
-                    st.error(str(e))
+                except Exception as e:
+                    st.warning(f"No se pudo sincronizar con TheSportsDB: {e}")
 
         stats = leer_df("SELECT estado, COUNT(*) AS cantidad FROM partidos GROUP BY estado")
         conteo = dict(zip(stats["estado"], stats["cantidad"])) if not stats.empty else {}
@@ -729,7 +761,7 @@ def tab_mis_pronosticos(username: str) -> None:
     if pendientes.empty:
         with st.container(border=True, key="card_sin_partidos"):
             st.info(
-                "No hay partidos pendientes en este momento. La app actualiza el fixture desde ESPN automáticamente cada 15 minutos.",
+                "No hay partidos pendientes en este momento. La app actualiza el fixture desde TheSportsDB automáticamente cada 15 minutos.",
                 icon=":material/sports_soccer:",
             )
         return
