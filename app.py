@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import ipaddress
 import os
 from datetime import datetime, timedelta, timezone
 from typing import Callable, TypeVar
@@ -24,7 +25,7 @@ import numpy as np
 import pandas as pd
 import psycopg2
 from psycopg2 import sql as psycopg2_sql
-from psycopg2.extensions import cursor as PostgresCursor
+from psycopg2.extensions import cursor as PostgresCursor, parse_dsn
 import requests
 import streamlit as st
 
@@ -324,9 +325,23 @@ CREATE TABLE IF NOT EXISTS meta (
 _TRANSACTION_RESULT = TypeVar("_TRANSACTION_RESULT")
 
 
+def _host_es_local(host: str | None) -> bool:
+    if not host:
+        return True
+
+    host = host.strip().lower().rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
 def _nueva_conexion():
     kwargs = {"connect_timeout": 10}
-    if "sslmode=" not in DATABASE_URL.lower():
+    parametros = parse_dsn(DATABASE_URL)
+    if "sslmode" not in parametros and not _host_es_local(parametros.get("host")):
         kwargs["sslmode"] = "require"
     return psycopg2.connect(DATABASE_URL, **kwargs)
 

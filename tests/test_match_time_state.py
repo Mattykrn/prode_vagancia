@@ -6,6 +6,43 @@ import app
 
 
 class MatchTimeAndStateTests(unittest.TestCase):
+    def test_connection_honors_explicit_sslmode_for_local_postgres(self):
+        database_url = "postgresql://postgres:dev@127.0.0.1:5432/prode_dev?sslmode=disable"
+
+        with (
+            patch.object(app, "DATABASE_URL", database_url),
+            patch.object(app.psycopg2, "connect") as connect,
+        ):
+            app._nueva_conexion()
+
+        connect.assert_called_once_with(database_url, connect_timeout=10)
+
+    def test_connection_does_not_require_ssl_for_local_postgres_by_default(self):
+        database_url = "postgresql://postgres:dev@localhost:5432/prode_dev"
+
+        with (
+            patch.object(app, "DATABASE_URL", database_url),
+            patch.object(app.psycopg2, "connect") as connect,
+        ):
+            app._nueva_conexion()
+
+        connect.assert_called_once_with(database_url, connect_timeout=10)
+
+    def test_connection_requires_ssl_for_remote_postgres_by_default(self):
+        database_url = "postgresql://postgres:dev@db.example.com:5432/prode"
+
+        with (
+            patch.object(app, "DATABASE_URL", database_url),
+            patch.object(app.psycopg2, "connect") as connect,
+        ):
+            app._nueva_conexion()
+
+        connect.assert_called_once_with(
+            database_url,
+            connect_timeout=10,
+            sslmode="require",
+        )
+
     def test_api_football_in_play_statuses_are_explicit(self):
         for status in ("1H", "2H", "HT", "ET", "P", "LIVE", "INT"):
             with self.subTest(status=status):

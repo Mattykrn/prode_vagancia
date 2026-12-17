@@ -15,7 +15,7 @@ Configurá los secretos en Render → servicio → Environment. No pegues creden
 
 | Variable | Requisito | Descripción |
 | --- | --- | --- |
-| `DATABASE_URL` | Obligatoria | URI de conexión a PostgreSQL/Supabase. Usá el pooler recomendado por Supabase si el host directo no es accesible desde Render. |
+| `DATABASE_URL` | Obligatoria | URI de conexión a PostgreSQL/Supabase. Usá el pooler recomendado por Supabase si el host directo no es accesible desde Render. Para PostgreSQL local, `sslmode=disable` es respetado; las bases remotas requieren SSL por defecto. |
 | `API_FOOTBALL_KEY` | Para API-Football | Token de API-Football. Si no está configurado, la sincronización de esa fuente informa el error y no consulta la API. |
 | `ADMIN_USERNAME` | Opcional | Nombre del usuario administrador; por defecto `admin`. |
 | `GROUP_CODE` | Opcional | Código de invitación. Configuralo para restringir el registro; vacío permite registro sin código. |

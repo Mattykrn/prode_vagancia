@@ -14,7 +14,7 @@ La app carga variables del entorno. En local también lee `.env` si existe; ese 
 
 | Variable | Requerida | Uso |
 | --- | --- | --- |
-| `DATABASE_URL` | Sí | Conexión PostgreSQL/Supabase. Mantener como secreto. |
+| `DATABASE_URL` | Sí | Conexión PostgreSQL/Supabase. Mantener como secreto. En local podés agregar `sslmode=disable`; para bases remotas, si no se indica un modo, la app exige SSL. |
 | `API_FOOTBALL_KEY` | Para API-Football | Token de API-Football. Si falta, esa sincronización se desactiva con un aviso. |
 | `ADMIN_USERNAME` | No | Usuario administrador; por defecto `admin`. |
 | `GROUP_CODE` | No | Código de invitación. Si queda vacío, el registro no exige código. |
