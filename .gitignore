@@ -5,6 +5,7 @@
 
 # Entorno virtual y caché de Python
 .venv/
+.venv-1/
 venv/
 __pycache__/
 *.pyc

@@ -1,41 +1,57 @@
-# ⚽ El Potrero Prode (100% Automático)
+# El Potrero Prode
 
-Prode de fútbol 100% en Python con **Streamlit + SQLite + Pandas**.
-Cero carga manual de partidos o resultados: todo se sincroniza automáticamente con un clic (**🔄 Sincronizar Fecha y Resultados**).
+Aplicación de pronósticos de fútbol construida con Python y Streamlit. Usa PostgreSQL/Supabase para persistencia, API-Football y Flashscore para sincronizar partidos.
 
-## 1. Obtener la API Key gratis (2 minutos)
+## Requisitos
 
-1. Entrá a https://www.football-data.org/client/register
-2. Ingresá tu nombre y correo electrónico y aceptá los términos.
-3. Te llega un correo inmediato con tu **API Token** (una cadena alfanumérica).
-4. Pegalo en `.streamlit/secrets.toml` (o directo en la barra lateral de la app):
-   ```toml
-   FOOTBALL_DATA_API_KEY = "tu_token_aqui"
-   ```
+- Python 3.11.9 recomendado para coincidir con Render.
+- Una base PostgreSQL accesible. Para desarrollo local, usá una base desechable y no la URL de producción.
+- Las dependencias de `requirements.txt`.
 
-> **¿Y la Liga Profesional Argentina?** El plan gratis de football-data.org no la incluye.
-> Por eso la app trae integrada la fuente **Liga Profesional Argentina (ESPN · Sin Key)** lista para usar con un clic, y además incluye `scrapear_fixture_html()` con `requests` + `BeautifulSoup` por si querés scrapear tablas HTML estáticas.
+## Configuración
 
-## 2. Correrlo en local
+La app carga variables del entorno. En local también lee `.env` si existe; ese archivo está ignorado por Git y no debe subirse.
+
+| Variable | Requerida | Uso |
+| --- | --- | --- |
+| `DATABASE_URL` | Sí | Conexión PostgreSQL/Supabase. Mantener como secreto. |
+| `API_FOOTBALL_KEY` | Para API-Football | Token de API-Football. Si falta, esa sincronización se desactiva con un aviso. |
+| `ADMIN_USERNAME` | No | Usuario administrador; por defecto `admin`. |
+| `GROUP_CODE` | No | Código de invitación. Si queda vacío, el registro no exige código. |
+| `CIERRE_PRONOSTICOS_MINUTOS_ANTES` | No | Minutos antes del inicio para cerrar pronósticos; por defecto `0`. |
+| `FLASHSCORE_URL_BASE` | No | URL base de Flashscore. |
+| `FLASHSCORE_THROTTLE_MINUTOS` | No | Intervalo mínimo entre sincronizaciones; por defecto `15`. |
+| `FLASHSCORE_LIGAS` | No | Ligas separadas por coma para filtrar Flashscore. |
+| `FLASHSCORE_EQUIPOS` | No | Equipos separados por coma para filtrar Flashscore. |
+
+No escribas valores reales de conexión o tokens en documentación, código o commits. Si una credencial ya se publicó, rotala.
+
+## Ejecución local
+
+Creá y activá un entorno con la versión de Python usada en Render:
 
 ```bash
-cd prode_app
-python3 -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+```
 
-cp .streamlit/secrets.toml.example .streamlit/secrets.toml
+Configurá `DATABASE_URL` para una base de desarrollo antes de iniciar la app:
+
+```bash
 streamlit run app.py
 ```
 
-Abrí http://localhost:8501 y tocá **🔄 Sincronizar Fecha y Resultados**.
+El arranque inicial puede crear/migrar tablas y cargar partidos de ejemplo si la base está vacía. No lo ejecutes con una base de producción sin revisar antes esos efectos.
 
-## 3. Desplegarlo gratis en Streamlit Community Cloud
+## Pruebas unitarias
 
-1. Subí esta carpeta a un repositorio en GitHub.
-2. Entrá a https://share.streamlit.io → **Create app** → elegí tu repo, branch `main` y archivo `app.py`.
-3. En **Advanced settings → Secrets**, pegá:
-   ```toml
-   FOOTBALL_DATA_API_KEY = "tu_token_aqui"
-   ```
-4. Hacé clic en **Deploy**. En menos de 2 minutos tenés tu URL pública `https://tu-app.streamlit.app`.
+Con el entorno virtual activado:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## Despliegue en Render
+
+El Blueprint está definido en `render.yaml`: usa Python 3.11.9, instala `requirements.txt`, arranca Streamlit en el puerto asignado por Render y verifica `/_stcore/health`. Revisá [DEPLOY.md](./DEPLOY.md) antes de desplegar.

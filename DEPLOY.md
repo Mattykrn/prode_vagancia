@@ -1,35 +1,37 @@
-# 🚀 Despliegue en Render.com — El Potrero Prode
+# Despliegue en Render
 
-- **Repo GitHub:** `Mattykrn/prode_vagancia` (rama `main`)
-- **Servicio Render:** `prode-vagancia`
-- **Supabase:** proyecto `ivcxnzvuybwzjiruerod`
+El servicio se configura desde `render.yaml`. Conectá el repositorio y la rama que querés desplegar como Blueprint; la raíz del repositorio contiene `app.py`, `requirements.txt` y `render.yaml`.
 
----
+## Configuración del servicio
 
-## 1. Configurar las 3 Environment Variables en Render
+- Runtime: Python 3.11.9.
+- Build command: `pip install -r requirements.txt`.
+- Start command: `streamlit run app.py --server.port $PORT --server.address 0.0.0.0`.
+- Health check: `/_stcore/health` (endpoint integrado de Streamlit).
 
-En **Render → servicio `prode-vagancia` → Environment → Environment Variables**, cargá únicamente estas **3 variables**:
+## Variables de entorno
 
-| Key | Value |
-|---|---|
-| `DATABASE_URL` | `postgresql://postgres:PotreroProde2026@db.ivcxnzvuybwzjiruerod.supabase.co:5432/postgres?sslmode=require` |
-| `ADMIN_USERNAME` | `admin` |
-| `GROUP_CODE` | `VAGANCIA2024` |
+Configurá los secretos en Render → servicio → Environment. No pegues credenciales en este archivo ni las incluyas en Git.
 
-> ⚠️ **Si Render Free muestra `Network is unreachable` al conectar a Supabase:**
-> El host directo `db.ivcxnzvuybwzjiruerod.supabase.co` es solo IPv6. En ese caso, reemplazá `DATABASE_URL` por el **Pooler IPv4** que figura en Supabase → **Connect → Session/Transaction pooler**:
-> `postgresql://postgres.ivcxnzvuybwzjiruerod:PotreroProde2026@aws-0-us-west-1.pooler.supabase.com:6543/postgres?sslmode=require`
+| Variable | Requisito | Descripción |
+| --- | --- | --- |
+| `DATABASE_URL` | Obligatoria | URI de conexión a PostgreSQL/Supabase. Usá el pooler recomendado por Supabase si el host directo no es accesible desde Render. |
+| `API_FOOTBALL_KEY` | Para API-Football | Token de API-Football. Si no está configurado, la sincronización de esa fuente informa el error y no consulta la API. |
+| `ADMIN_USERNAME` | Opcional | Nombre del usuario administrador; por defecto `admin`. |
+| `GROUP_CODE` | Opcional | Código de invitación. Configuralo para restringir el registro; vacío permite registro sin código. |
+| `CIERRE_PRONOSTICOS_MINUTOS_ANTES` | Opcional | Minutos antes del inicio para cerrar pronósticos; por defecto `0`. |
+| `FLASHSCORE_URL_BASE` | Opcional | URL base de Flashscore. |
+| `FLASHSCORE_THROTTLE_MINUTOS` | Opcional | Intervalo mínimo de sincronización de Flashscore; por defecto `15`. |
+| `FLASHSCORE_LIGAS` | Opcional | Ligas separadas por coma para filtrar partidos. |
+| `FLASHSCORE_EQUIPOS` | Opcional | Equipos separados por coma para filtrar partidos. |
 
----
+`render.yaml` marca `DATABASE_URL`, `API_FOOTBALL_KEY` y `GROUP_CODE` como variables que se configuran fuera del repositorio. No guardes sus valores en este documento.
 
-## 2. Subir los cambios a GitHub (`git push`)
+## Antes del primer despliegue
 
-```bash
-cd /home/mati/Projects/prode_app
-git add .gitignore requirements.txt Procfile render.yaml app.py DEPLOY.md .streamlit/config.toml
-git commit -m "Auth clasica con bcrypt y diseno futbolero"
-git push origin main
-```
+1. Rotá cualquier credencial que haya estado escrita en código o documentación y cargá el valor nuevo únicamente en el entorno de Render.
+2. Confirmá que `scraper_flashscore.py` y los cambios de `app.py` estén incluidos en el commit que vas a desplegar.
+3. Tené presente que el arranque inicial ejecuta la inicialización/migración del esquema y puede insertar partidos de ejemplo si la base no tiene la marca correspondiente. Validá ese comportamiento primero en una base de desarrollo.
+4. Comprobá el estado del servicio y que el health check `/_stcore/health` responda correctamente.
 
-Render detecta el push en `main`, instala `requirements.txt` y arranca con `Procfile`.
-No hace falta ningún Secret File ni credenciales de Google OAuth.
+Para desarrollo local, consultá los pasos de configuración en [README.md](./README.md) y usá una base desechable, no la base de producción.

@@ -12,17 +12,28 @@ Aplicación web en Streamlit lista para Render.com:
 
 from __future__ import annotations
 
+import hashlib
 import html
 import os
 from datetime import datetime, timedelta, timezone
+from typing import Callable, TypeVar
 from zoneinfo import ZoneInfo
 
 import bcrypt
 import numpy as np
 import pandas as pd
 import psycopg2
+from psycopg2 import sql as psycopg2_sql
+from psycopg2.extensions import cursor as PostgresCursor
 import requests
 import streamlit as st
+
+from scraper_flashscore import (
+    FiltroRelevancia,
+    PartidoFlashscore,
+    ResultadoScraping,
+    obtener_partidos_del_dia,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -52,10 +63,10 @@ _cargar_env_local()
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin").strip()
-GROUP_CODE = os.environ.get("GROUP_CODE", "VAGANCIA2024").strip()
+GROUP_CODE = os.environ.get("GROUP_CODE", "").strip()
 
 TZ_AR = ZoneInfo("America/Argentina/Buenos_Aires")
-API_FOOTBALL_KEY = "8edf973f976ec0ac890bc8333b4dd4f3"
+API_FOOTBALL_KEY = os.environ.get("API_FOOTBALL_KEY", "").strip()
 URL_FOOTBALL = "https://v3.football.api-sports.io/fixtures"
 LEAGUE_ID = 135
 SEASON = 2026
@@ -63,6 +74,18 @@ THROTTLE_MINUTOS = 15
 PUNTOS_EXACTO = 3
 PUNTOS_SIGNO = 1
 MAX_GOLES = 20
+# Minutos antes del inicio (hora AR) en que se cierran los pronósticos.
+# 0 = se cierran exactamente al pitazo inicial.
+CIERRE_PRONOSTICOS_MINUTOS_ANTES = int(os.environ.get("CIERRE_PRONOSTICOS_MINUTOS_ANTES", "0"))
+
+# ---------------------------------------------------------------------------
+# Configuración de Flashscore (fuente complementaria de partidos y horarios)
+# ---------------------------------------------------------------------------
+FLASHSCORE_URL_BASE = os.environ.get("FLASHSCORE_URL_BASE", "https://www.flashscore.com.ar/").strip()
+FLASHSCORE_THROTTLE_MINUTOS = int(os.environ.get("FLASHSCORE_THROTTLE_MINUTOS", "15"))
+# Offset para generar ids numéricos de partidos desde Flashscore sin colisionar
+# con los de API-Football (que usan 1_000_000_000 + fixture_id).
+FLASHSCORE_ID_OFFSET = 2_000_000_000
 
 
 # ---------------------------------------------------------------------------
@@ -245,23 +268,41 @@ def render_footer() -> None:
 # ---------------------------------------------------------------------------
 # Base de datos (Supabase PostgreSQL con psycopg2 + @st.cache_resource)
 # ---------------------------------------------------------------------------
-SCHEMA_SQL = """
+ESTADOS_PARTIDOS = (
+    "pendiente",
+    "finalizado",
+    "en_juego",
+    "suspendido",
+    "postergado",
+    "anulado",
+)
+ESTADOS_PARTIDOS_SQL = ", ".join(f"'{estado}'" for estado in ESTADOS_PARTIDOS)
+
+SCHEMA_SQL = f"""
 CREATE TABLE IF NOT EXISTS users (
     id            SERIAL PRIMARY KEY,
     username      TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
-    group_code    TEXT DEFAULT 'VAGANCIA2024',
+    group_code    TEXT DEFAULT '',
     created_at    TIMESTAMP DEFAULT NOW()
 );
 
 CREATE TABLE IF NOT EXISTS partidos (
     id                 BIGINT PRIMARY KEY,
     fecha_matchday     TEXT   NOT NULL,
+    fecha_inicio_utc   TIMESTAMPTZ,
+    fecha_cierre       TIMESTAMPTZ,
     equipo_local       TEXT   NOT NULL,
     equipo_visitante   TEXT   NOT NULL,
     gol_local_real     INTEGER,
     gol_visitante_real INTEGER,
-    estado             TEXT   NOT NULL CHECK (estado IN ('pendiente', 'finalizado'))
+    estado             TEXT   NOT NULL,
+    actualizado_en     TIMESTAMPTZ DEFAULT NOW(),
+    CONSTRAINT partidos_estado_check CHECK (estado IN ({ESTADOS_PARTIDOS_SQL})),
+    CONSTRAINT partidos_estado_goles_check CHECK (
+        (estado = 'finalizado' AND gol_local_real IS NOT NULL AND gol_visitante_real IS NOT NULL)
+        OR (estado <> 'finalizado')
+    )
 );
 
 CREATE TABLE IF NOT EXISTS pronosticos (
@@ -280,6 +321,15 @@ CREATE TABLE IF NOT EXISTS meta (
 );
 """
 
+_TRANSACTION_RESULT = TypeVar("_TRANSACTION_RESULT")
+
+
+def _nueva_conexion():
+    kwargs = {"connect_timeout": 10}
+    if "sslmode=" not in DATABASE_URL.lower():
+        kwargs["sslmode"] = "require"
+    return psycopg2.connect(DATABASE_URL, **kwargs)
+
 
 def validar_database_url() -> None:
     """Detiene la app con un mensaje claro si DATABASE_URL no está configurada."""
@@ -295,10 +345,7 @@ def validar_database_url() -> None:
 @st.cache_resource
 def get_connection():
     """Mantiene una conexión cacheada a Supabase PostgreSQL con sslmode=require."""
-    kwargs = {"connect_timeout": 10}
-    if "sslmode=" not in DATABASE_URL.lower():
-        kwargs["sslmode"] = "require"
-    return psycopg2.connect(DATABASE_URL, **kwargs)
+    return _nueva_conexion()
 
 
 def _obtener_conexion_activa():
@@ -338,10 +385,168 @@ def execute_query(query: str, params: tuple | None = None, fetch: bool = False):
             raise
 
 
+def execute_transaction(
+    operation: Callable[[PostgresCursor], _TRANSACTION_RESULT],
+) -> _TRANSACTION_RESULT:
+    """Ejecuta una operación completa y confirma o revierte todas sus escrituras."""
+    conn = None
+    for intento in range(2):
+        try:
+            conn = _nueva_conexion()
+        except (psycopg2.InterfaceError, psycopg2.OperationalError):
+            if intento == 1:
+                raise
+        else:
+            break
+
+    if conn is None:
+        raise RuntimeError("No se pudo conectar para iniciar la transacción.")
+
+    try:
+        with conn:
+            with conn.cursor() as cur:
+                return operation(cur)
+    finally:
+        if not conn.closed:
+            conn.close()
+
+
+
+def _asegurar_checks_partidos() -> None:
+    """Migra checks antiguos preservando la integridad de goles."""
+    constraints, _ = execute_query(
+        """
+        SELECT conname, pg_get_constraintdef(oid)
+        FROM pg_constraint
+        WHERE conrelid = 'partidos'::regclass
+          AND contype = 'c'
+        """,
+        fetch=True,
+    )
+
+    def es_check_estado(definicion: str) -> bool:
+        return "estado" in definicion.lower() and "'pendiente'" in definicion.lower()
+
+    def es_check_estado_actualizado(definicion: str) -> bool:
+        definicion_lower = definicion.lower()
+        return es_check_estado(definicion) and all(
+            f"'{estado}'" in definicion_lower for estado in ESTADOS_PARTIDOS
+        )
+
+    checks_estado = [
+        (nombre, definicion)
+        for nombre, definicion in constraints
+        if nombre != "partidos_estado_goles_check" and es_check_estado(definicion)
+    ]
+    check_estado_actualizado = any(
+        es_check_estado_actualizado(definicion)
+        for _, definicion in checks_estado
+    )
+    hay_check_goles = any(
+        nombre == "partidos_estado_goles_check" for nombre, _ in constraints
+    )
+    if (
+        check_estado_actualizado
+        and len(checks_estado) == 1
+        and hay_check_goles
+    ):
+        return
+
+    def migrar_checks(cur: PostgresCursor) -> None:
+        cur.execute("LOCK TABLE partidos IN ACCESS EXCLUSIVE MODE")
+        cur.execute(
+            """
+            SELECT conname, pg_get_constraintdef(oid)
+            FROM pg_constraint
+            WHERE conrelid = 'partidos'::regclass
+              AND contype = 'c'
+            """
+        )
+        checks_actuales = cur.fetchall()
+        estado_actualizado = any(
+            nombre != "partidos_estado_goles_check"
+            and es_check_estado_actualizado(definicion)
+            for nombre, definicion in checks_actuales
+        )
+        checks_estado_actuales = [
+            (nombre, definicion)
+            for nombre, definicion in checks_actuales
+            if nombre != "partidos_estado_goles_check"
+            and es_check_estado(definicion)
+        ]
+
+        if not estado_actualizado or len(checks_estado_actuales) != 1:
+            for nombre, definicion in checks_actuales:
+                es_check_legado = (
+                    nombre == "partidos_estado_check"
+                    or (
+                        nombre != "partidos_estado_goles_check"
+                        and es_check_estado(definicion)
+                    )
+                )
+                if es_check_legado:
+                    cur.execute(
+                        psycopg2_sql.SQL(
+                            "ALTER TABLE partidos DROP CONSTRAINT IF EXISTS {}"
+                        ).format(psycopg2_sql.Identifier(nombre))
+                    )
+
+            cur.execute(
+                """
+                UPDATE partidos
+                SET estado = CASE estado
+                    WHEN 'programado' THEN 'pendiente'
+                    WHEN 'en_vivo' THEN 'en_juego'
+                    WHEN 'reprogramado' THEN 'postergado'
+                    ELSE estado
+                END
+                WHERE estado IN ('programado', 'en_vivo', 'reprogramado')
+                """
+            )
+            cur.execute(
+                "SELECT DISTINCT estado FROM partidos WHERE NOT (estado = ANY(%s))",
+                (list(ESTADOS_PARTIDOS),),
+            )
+            estados_invalidos = [str(row[0]) for row in cur.fetchall()]
+            if estados_invalidos:
+                raise ValueError(
+                    "Hay estados de partidos que requieren revisión manual: "
+                    + ", ".join(estados_invalidos)
+                )
+            cur.execute(
+                f"ALTER TABLE partidos ADD CONSTRAINT partidos_estado_check "
+                f"CHECK (estado IN ({ESTADOS_PARTIDOS_SQL}))"
+            )
+
+        if not any(
+            nombre == "partidos_estado_goles_check"
+            for nombre, _ in checks_actuales
+        ):
+            cur.execute(
+                "ALTER TABLE partidos ADD CONSTRAINT partidos_estado_goles_check CHECK ("
+                "(estado = 'finalizado' AND gol_local_real IS NOT NULL AND gol_visitante_real IS NOT NULL)"
+                " OR (estado <> 'finalizado'))"
+            )
+
+    execute_transaction(migrar_checks)
+
+
 def inicializar_db() -> None:
-    """Crea las tablas en Supabase si todavía no existen."""
+    """Crea las tablas en Supabase si todavía no existen y migra las existentes."""
     try:
         execute_query(SCHEMA_SQL)
+
+        # Migración de tablas ya creadas: agregar columnas nuevas si faltan.
+        for columna, definicion in (
+            ("fecha_inicio_utc", "TIMESTAMPTZ"),
+            ("fecha_cierre", "TIMESTAMPTZ"),
+            ("actualizado_en", "TIMESTAMPTZ DEFAULT NOW()"),
+        ):
+            execute_query(
+                f"ALTER TABLE partidos ADD COLUMN IF NOT EXISTS {columna} {definicion}"
+            )
+
+        _asegurar_checks_partidos()
     except Exception as e:
         st.error(
             f"No se pudo conectar a Supabase PostgreSQL (`{type(e).__name__}: {e}`). "
@@ -378,29 +583,32 @@ def cargar_partidos_ejemplo() -> None:
     if leer_meta("ejemplos_cargados"):
         return
 
+    ahora_utc = datetime.now(timezone.utc)
     partidos_ejemplo = [
-        {"id": 1000000001, "fecha_matchday": "Liga Argentina · 01/12 21:00", "equipo_local": "Boca Juniors", "equipo_visitante": "River Plate", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente"},
-        {"id": 1000000002, "fecha_matchday": "Liga Argentina · 02/12 19:30", "equipo_local": "Racing", "equipo_visitante": "Independiente", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente"},
-        {"id": 1000000003, "fecha_matchday": "Liga Argentina · 03/12 20:00", "equipo_local": "San Lorenzo", "equipo_visitante": "Huracán", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente"},
-        {"id": 1000000004, "fecha_matchday": "Liga Argentina · 04/12 21:30", "equipo_local": "Vélez", "equipo_visitante": "Estudiantes", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente"},
-        {"id": 1000000005, "fecha_matchday": "Liga Argentina · 05/12 18:00", "equipo_local": "Lanús", "equipo_visitante": "Banfield", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente"},
-        {"id": 1000000006, "fecha_matchday": "Liga Argentina · 28/11 21:00", "equipo_local": "Boca Juniors", "equipo_visitante": "Racing", "gol_local_real": 2, "gol_visitante_real": 1, "estado": "finalizado"},
-        {"id": 1000000007, "fecha_matchday": "Liga Argentina · 27/11 19:30", "equipo_local": "River Plate", "equipo_visitante": "San Lorenzo", "gol_local_real": 3, "gol_visitante_real": 0, "estado": "finalizado"},
-        {"id": 1000000008, "fecha_matchday": "Liga Argentina · 26/11 20:00", "equipo_local": "Independiente", "equipo_visitante": "Vélez", "gol_local_real": 1, "gol_visitante_real": 1, "estado": "finalizado"},
-        {"id": 1000000009, "fecha_matchday": "Liga Argentina · 25/11 21:30", "equipo_local": "Huracán", "equipo_visitante": "Lanús", "gol_local_real": 0, "gol_visitante_real": 2, "estado": "finalizado"},
-        {"id": 1000000010, "fecha_matchday": "Liga Argentina · 24/11 18:00", "equipo_local": "Estudiantes", "equipo_visitante": "Banfield", "gol_local_real": 2, "gol_visitante_real": 2, "estado": "finalizado"},
+        {"id": 1000000001, "fecha_matchday": "Liga Argentina · 01/12 21:00", "equipo_local": "Boca Juniors", "equipo_visitante": "River Plate", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente", "fecha_inicio_utc": ahora_utc, "fecha_cierre": ahora_utc},
+        {"id": 1000000002, "fecha_matchday": "Liga Argentina · 02/12 19:30", "equipo_local": "Racing", "equipo_visitante": "Independiente", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente", "fecha_inicio_utc": ahora_utc, "fecha_cierre": ahora_utc},
+        {"id": 1000000003, "fecha_matchday": "Liga Argentina · 03/12 20:00", "equipo_local": "San Lorenzo", "equipo_visitante": "Huracán", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente", "fecha_inicio_utc": ahora_utc, "fecha_cierre": ahora_utc},
+        {"id": 1000000004, "fecha_matchday": "Liga Argentina · 04/12 21:30", "equipo_local": "Vélez", "equipo_visitante": "Estudiantes", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente", "fecha_inicio_utc": ahora_utc, "fecha_cierre": ahora_utc},
+        {"id": 1000000005, "fecha_matchday": "Liga Argentina · 05/12 18:00", "equipo_local": "Lanús", "equipo_visitante": "Banfield", "gol_local_real": None, "gol_visitante_real": None, "estado": "pendiente", "fecha_inicio_utc": ahora_utc, "fecha_cierre": ahora_utc},
+        {"id": 1000000006, "fecha_matchday": "Liga Argentina · 28/11 21:00", "equipo_local": "Boca Juniors", "equipo_visitante": "Racing", "gol_local_real": 2, "gol_visitante_real": 1, "estado": "finalizado", "fecha_inicio_utc": ahora_utc, "fecha_cierre": ahora_utc},
+        {"id": 1000000007, "fecha_matchday": "Liga Argentina · 27/11 19:30", "equipo_local": "River Plate", "equipo_visitante": "San Lorenzo", "gol_local_real": 3, "gol_visitante_real": 0, "estado": "finalizado", "fecha_inicio_utc": ahora_utc, "fecha_cierre": ahora_utc},
+        {"id": 1000000008, "fecha_matchday": "Liga Argentina · 26/11 20:00", "equipo_local": "Independiente", "equipo_visitante": "Vélez", "gol_local_real": 1, "gol_visitante_real": 1, "estado": "finalizado", "fecha_inicio_utc": ahora_utc, "fecha_cierre": ahora_utc},
+        {"id": 1000000009, "fecha_matchday": "Liga Argentina · 25/11 21:30", "equipo_local": "Huracán", "equipo_visitante": "Lanús", "gol_local_real": 0, "gol_visitante_real": 2, "estado": "finalizado", "fecha_inicio_utc": ahora_utc, "fecha_cierre": ahora_utc},
+        {"id": 1000000010, "fecha_matchday": "Liga Argentina · 24/11 18:00", "equipo_local": "Estudiantes", "equipo_visitante": "Banfield", "gol_local_real": 2, "gol_visitante_real": 2, "estado": "finalizado", "fecha_inicio_utc": ahora_utc, "fecha_cierre": ahora_utc},
     ]
 
     for partido in partidos_ejemplo:
         execute_query(
             """
-            INSERT INTO partidos (id, fecha_matchday, equipo_local, equipo_visitante, gol_local_real, gol_visitante_real, estado)
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
+            INSERT INTO partidos (id, fecha_matchday, fecha_inicio_utc, fecha_cierre, equipo_local, equipo_visitante, gol_local_real, gol_visitante_real, estado)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
             ON CONFLICT (id) DO NOTHING
             """,
             (
                 partido["id"],
                 partido["fecha_matchday"],
+                partido.get("fecha_inicio_utc"),
+                partido.get("fecha_cierre"),
                 partido["equipo_local"],
                 partido["equipo_visitante"],
                 partido["gol_local_real"],
@@ -447,7 +655,7 @@ def registrar_usuario(username: str, password: str, group_code: str) -> tuple[bo
     if filas:
         return False, f"El usuario **{username}** ya existe. Probá iniciando sesión."
 
-    codigo_guardado = group_code or "VAGANCIA2024"
+    codigo_guardado = group_code or GROUP_CODE
     execute_query(
         "INSERT INTO users (username, password_hash, group_code) VALUES (%s, %s, %s)",
         (username, hash_password(password), codigo_guardado),
@@ -536,8 +744,12 @@ def pantalla_auth() -> None:
 # ---------------------------------------------------------------------------
 def _utc_a_hora_ar(utc_iso: str) -> str:
     try:
-        dt = datetime.fromisoformat(utc_iso.replace("Z", "+00:00"))
-        return dt.astimezone(TZ_AR).strftime("%d/%m %H:%M")
+        fecha_utc = _normalizar_fecha_utc(
+            datetime.fromisoformat(utc_iso.replace("Z", "+00:00"))
+        )
+        if fecha_utc is None:
+            return ""
+        return fecha_utc.astimezone(TZ_AR).strftime("%d/%m %H:%M")
     except (TypeError, ValueError):
         return ""
 
@@ -546,44 +758,55 @@ def upsert_partidos(registros: list[dict]) -> dict:
     if not registros:
         return {"creados": 0, "actualizados": 0, "total": 0}
 
-    rows, _ = execute_query("SELECT id FROM partidos", fetch=True)
-    existentes = {int(r[0]) for r in rows}
-    creados = 0
-    actualizados = 0
+    por_id = {int(p["id"]): p for p in registros}
+    registros_ordenados = [por_id[pid] for pid in sorted(por_id)]
 
-    for p in registros:
-        pid = int(p["id"])
-        execute_query(
-            """
-            INSERT INTO partidos (
-                id, fecha_matchday, equipo_local, equipo_visitante,
-                gol_local_real, gol_visitante_real, estado
+    def guardar_lote(cur: PostgresCursor) -> dict:
+        ids = list(por_id)
+        cur.execute("SELECT id FROM partidos WHERE id = ANY(%s)", (ids,))
+        existentes = {int(row[0]) for row in cur.fetchall()}
+
+        for p in registros_ordenados:
+            cur.execute(
+                """
+                INSERT INTO partidos (
+                    id, fecha_matchday, fecha_inicio_utc, fecha_cierre,
+                    equipo_local, equipo_visitante,
+                    gol_local_real, gol_visitante_real, estado
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (id) DO UPDATE SET
+                    fecha_matchday     = EXCLUDED.fecha_matchday,
+                    fecha_inicio_utc   = EXCLUDED.fecha_inicio_utc,
+                    fecha_cierre       = EXCLUDED.fecha_cierre,
+                    equipo_local       = EXCLUDED.equipo_local,
+                    equipo_visitante   = EXCLUDED.equipo_visitante,
+                    gol_local_real     = EXCLUDED.gol_local_real,
+                    gol_visitante_real = EXCLUDED.gol_visitante_real,
+                    estado             = EXCLUDED.estado,
+                    actualizado_en     = NOW()
+                """,
+                (
+                    int(p["id"]),
+                    str(p["fecha_matchday"]),
+                    p.get("fecha_inicio_utc"),
+                    p.get("fecha_cierre"),
+                    str(p["equipo_local"]),
+                    str(p["equipo_visitante"]),
+                    p["gol_local_real"],
+                    p["gol_visitante_real"],
+                    str(p["estado"]),
+                ),
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s)
-            ON CONFLICT (id) DO UPDATE SET
-                fecha_matchday     = EXCLUDED.fecha_matchday,
-                equipo_local       = EXCLUDED.equipo_local,
-                equipo_visitante   = EXCLUDED.equipo_visitante,
-                gol_local_real     = EXCLUDED.gol_local_real,
-                gol_visitante_real = EXCLUDED.gol_visitante_real,
-                estado             = EXCLUDED.estado
-            """,
-            (
-                pid,
-                str(p["fecha_matchday"]),
-                str(p["equipo_local"]),
-                str(p["equipo_visitante"]),
-                p["gol_local_real"],
-                p["gol_visitante_real"],
-                str(p["estado"]),
-            ),
-        )
-        if pid in existentes:
-            actualizados += 1
-        else:
-            creados += 1
 
-    return {"creados": creados, "actualizados": actualizados, "total": len(registros)}
+        actualizados = sum(pid in existentes for pid in por_id)
+        return {
+            "creados": len(por_id) - actualizados,
+            "actualizados": actualizados,
+            "total": len(por_id),
+        }
+
+    return execute_transaction(guardar_lote)
 
 
 def _obtener_fixtures_apifootball(params: dict) -> list[dict]:
@@ -625,8 +848,28 @@ def _obtener_fixtures_apifootball(params: dict) -> list[dict]:
         return []
 
 
+def _mapear_estado_apifootball(status_short: str) -> str | None:
+    """Mapea el estado corto de API-Football a un estado persistible."""
+    if status_short in ("FT", "AET", "PEN"):
+        return "finalizado"
+    if status_short in ("NS", "TBD"):
+        return "pendiente"
+    if status_short in ("1H", "2H", "HT", "ET", "P", "LIVE", "IN", "INT", "FOU"):
+        return "en_juego"
+    if status_short == "SUSP":
+        return "suspendido"
+    if status_short == "POST":
+        return "postergado"
+    if status_short in ("CANC", "ABD", "AWD"):
+        return "anulado"
+    return None
+
+
 def sincronizar_apifootball() -> dict:
     """Consulta partidos próximos y finalizados de API-Football y actualiza Supabase."""
+    if not API_FOOTBALL_KEY:
+        raise RuntimeError("Falta configurar API_FOOTBALL_KEY para sincronizar API-Football.")
+
     fixtures: dict[int, dict] = {}
 
     for params in (
@@ -640,17 +883,15 @@ def sincronizar_apifootball() -> dict:
                 fixtures[int(fixture_id)] = fixture
 
     registros: list[dict] = []
-    estados_saltar = {
-        "1H", "2H", "HT", "ET", "P", "LIVE", "IN", "SUSP",
-        "INT", "ABD", "AWD", "CANC", "POST", "FOU",
-    }
 
     for fixture in fixtures.values():
         fixture_data = fixture.get("fixture") or {}
         fixture_id = fixture_data.get("id")
         status = fixture_data.get("status") or {}
         status_short = str(status.get("short") or "").strip().upper()
-        if status_short in estados_saltar:
+
+        estado = _mapear_estado_apifootball(status_short)
+        if estado is None:
             continue
 
         teams = fixture.get("teams") or {}
@@ -663,19 +904,21 @@ def sincronizar_apifootball() -> dict:
         gol_local = goals.get("home")
         gol_visitante = goals.get("away")
 
-        if status_short in ("FT", "AET", "PEN"):
-            estado = "finalizado"
-        elif status_short in ("NS", "TBD"):
-            estado = "pendiente"
-        else:
-            continue
-
+        # Se persiste el instante en UTC y se deriva la etiqueta visual en hora AR.
+        fecha_inicio_utc = None
+        fecha_cierre = None
         fecha_utc = fixture_data.get("date")
         try:
-            fecha_dt = datetime.fromisoformat(str(fecha_utc).replace("Z", "+00:00"))
+            fecha_dt = _normalizar_fecha_utc(
+                datetime.fromisoformat(str(fecha_utc).replace("Z", "+00:00"))
+            )
+            if fecha_dt is None:
+                raise ValueError("La fecha de inicio está vacía.")
+            fecha_inicio_utc = fecha_dt
             fecha_matchday = (
                 f"Liga Argentina · {fecha_dt.astimezone(TZ_AR):%d/%m %H:%M}"
             )
+            fecha_cierre = fecha_dt - timedelta(minutes=CIERRE_PRONOSTICOS_MINUTOS_ANTES)
         except (TypeError, ValueError):
             fecha_matchday = "Liga Argentina"
 
@@ -692,6 +935,8 @@ def sincronizar_apifootball() -> dict:
             {
                 "id": 1_000_000_000 + int(fixture_id),
                 "fecha_matchday": fecha_matchday,
+                "fecha_inicio_utc": fecha_inicio_utc,
+                "fecha_cierre": fecha_cierre,
                 "equipo_local": equipo_local,
                 "equipo_visitante": equipo_visitante,
                 "gol_local_real": gol_local_real,
@@ -716,6 +961,267 @@ def auto_sincronizar_con_throttle() -> None:
         sincronizar_apifootball()
     except Exception as e:
         st.session_state["sync_warning"] = f"No se pudo sincronizar con API-Football: {e}"
+
+
+def _clave_flashscore_a_id(clave_unica: str) -> int:
+    """Convierte una clave_unica de Flashscore en un id numérico BIGINT estable.
+
+    Usa los primeros 8 bytes del SHA-256 y les suma un offset para no colisionar
+    con los ids de API-Football (1_000_000_000 + fixture_id).
+    """
+    digest = hashlib.sha256(clave_unica.encode("utf-8")).digest()
+    return FLASHSCORE_ID_OFFSET + int.from_bytes(digest[:8], "big")
+
+
+def _mapear_estado_flashscore_a_partido(estado: str) -> str:
+    estados = {
+        "programado": "pendiente",
+        "en_vivo": "en_juego",
+        "finalizado": "finalizado",
+        "suspendido": "suspendido",
+        "reprogramado": "postergado",
+        "anulado": "anulado",
+    }
+    try:
+        return estados[estado]
+    except KeyError as exc:
+        raise ValueError(f"Estado Flashscore no soportado: {estado}") from exc
+
+
+def _insertar_o_actualizar_partido_flashscore(
+    cur: PostgresCursor,
+    p: PartidoFlashscore,
+) -> None:
+    """Inserta o actualiza un partido Flashscore dentro de la transacción activa."""
+    pid = _clave_flashscore_a_id(p.clave_unica)
+    fecha_inicio_utc = _normalizar_fecha_utc(p.fecha_inicio_utc)
+    fecha_inicio_ar = fecha_inicio_utc.astimezone(TZ_AR) if fecha_inicio_utc else None
+    fecha_matchday = (
+        f"Flashscore · {fecha_inicio_ar:%d/%m %H:%M}" if fecha_inicio_ar else "Flashscore"
+    )
+    fecha_cierre = None
+    if fecha_inicio_utc is not None:
+        fecha_cierre = fecha_inicio_utc - timedelta(minutes=CIERRE_PRONOSTICOS_MINUTOS_ANTES)
+    estado = _mapear_estado_flashscore_a_partido(p.estado)
+    cur.execute(
+        """
+        INSERT INTO partidos (
+            id, fecha_matchday, fecha_inicio_utc, fecha_cierre,
+            equipo_local, equipo_visitante,
+            gol_local_real, gol_visitante_real, estado
+        )
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (id) DO UPDATE SET
+            fecha_matchday     = EXCLUDED.fecha_matchday,
+            fecha_inicio_utc   = EXCLUDED.fecha_inicio_utc,
+            fecha_cierre       = EXCLUDED.fecha_cierre,
+            equipo_local       = EXCLUDED.equipo_local,
+            equipo_visitante   = EXCLUDED.equipo_visitante,
+            gol_local_real     = EXCLUDED.gol_local_real,
+            gol_visitante_real = EXCLUDED.gol_visitante_real,
+            estado             = EXCLUDED.estado,
+            actualizado_en     = NOW()
+        """,
+        (
+            pid,
+            fecha_matchday,
+            fecha_inicio_utc,
+            fecha_cierre,
+            str(p.equipo_local),
+            str(p.equipo_visitante),
+            p.gol_local,
+            p.gol_visitante,
+            estado,
+        ),
+    )
+
+
+def _upsert_partidos_flashscore(partidos: list[PartidoFlashscore]) -> dict:
+    if not partidos:
+        return {"creados": 0, "actualizados": 0, "omitidos": 0, "errores": 0}
+
+    por_id = {_clave_flashscore_a_id(p.clave_unica): p for p in partidos}
+    ids_ordenados = sorted(por_id)
+
+    def guardar_lote(cur: PostgresCursor) -> dict:
+        cur.execute("SELECT id FROM partidos WHERE id = ANY(%s)", (ids_ordenados,))
+        existentes = {int(row[0]) for row in cur.fetchall()}
+
+        for pid in ids_ordenados:
+            _insertar_o_actualizar_partido_flashscore(cur, por_id[pid])
+
+        actualizados = sum(pid in existentes for pid in ids_ordenados)
+        return {
+            "creados": len(ids_ordenados) - actualizados,
+            "actualizados": actualizados,
+            "omitidos": 0,
+            "errores": 0,
+        }
+
+    return execute_transaction(guardar_lote)
+
+
+def sincronizar_flashscore() -> dict:
+    """Obtiene partidos del día desde Flashscore y los sincroniza en Supabase.
+
+    Devuelve un diccionario con contadores de creados/actualizados/errores y la
+    lista de errores de scraping para mostrar en la UI.
+    """
+    filtro = FiltroRelevancia(
+        ligas=frozenset(
+            v.strip()
+            for v in os.environ.get("FLASHSCORE_LIGAS", "liga profesional,liga argentina,primera division,copa argentina").split(",")
+            if v.strip()
+        ),
+        equipos=frozenset(
+            v.strip()
+            for v in os.environ.get("FLASHSCORE_EQUIPOS", "").split(",")
+            if v.strip()
+        ),
+        incluir_todos_si_vacio=True,
+    )
+
+    try:
+        resultado: ResultadoScraping = obtener_partidos_del_dia(
+            fecha_ar=datetime.now(TZ_AR),
+            filtro=filtro,
+            url_base=FLASHSCORE_URL_BASE,
+        )
+    except Exception as e:  # pragma: no cover - defensivo
+        return {"creados": 0, "actualizados": 0, "errores": 1, "scraping_errores": [str(e)]}
+
+    stats = _upsert_partidos_flashscore(resultado.partidos)
+    stats["scraping_errores"] = resultado.errores
+    stats["total_encontrado"] = resultado.total_encontrado
+    stats["total_valido"] = resultado.total_valido
+    return stats
+
+
+def auto_sincronizar_flashscore_con_throttle() -> None:
+    """Sincroniza desde Flashscore si pasaron >= N min desde la última actualización."""
+    try:
+        ultima_str = leer_meta("last_sync_flashscore_utc")
+        if ultima_str:
+            ultima = datetime.fromisoformat(ultima_str)
+            if datetime.now(timezone.utc) - ultima < timedelta(minutes=FLASHSCORE_THROTTLE_MINUTOS):
+                return
+        stats = sincronizar_flashscore()
+        guardar_meta("last_sync_flashscore_utc", datetime.now(timezone.utc).isoformat())
+        if stats.get("scraping_errores"):
+            st.session_state["sync_warning_flashscore"] = (
+                "Flashscore: " + "; ".join(stats["scraping_errores"])
+            )
+    except Exception as e:  # pragma: no cover - defensivo
+        st.session_state["sync_warning_flashscore"] = f"No se pudo sincronizar con Flashscore: {e}"
+
+
+def _normalizar_fecha_utc(fecha: datetime | None) -> datetime | None:
+    if fecha is None or pd.isna(fecha):
+        return None
+    if fecha.tzinfo is None:
+        fecha = fecha.replace(tzinfo=timezone.utc)
+    return fecha.astimezone(timezone.utc)
+
+
+def _normalizar_fecha_ar(fecha: datetime | None) -> datetime | None:
+    fecha_utc = _normalizar_fecha_utc(fecha)
+    return fecha_utc.astimezone(TZ_AR) if fecha_utc is not None else None
+
+
+def _cierre_efectivo_ar(
+    fecha_cierre: datetime | None,
+) -> datetime | None:
+    return _normalizar_fecha_ar(fecha_cierre)
+
+
+def _partido_admite_pronostico(
+    estado: str,
+    gol_local_real: int | None,
+    gol_visitante_real: int | None,
+    fecha_cierre: datetime | None,
+    ahora_ar: datetime | None = None,
+) -> bool:
+    cierre_ar = _cierre_efectivo_ar(fecha_cierre)
+    if (
+        estado != "pendiente"
+        or gol_local_real is not None
+        or gol_visitante_real is not None
+        or cierre_ar is None
+    ):
+        return False
+    ahora = _normalizar_fecha_ar(ahora_ar or datetime.now(TZ_AR))
+    return ahora is not None and ahora <= cierre_ar
+
+
+def _guardar_pronosticos_en_lote(
+    username: str,
+    valores: dict[int, tuple[int, int]],
+) -> tuple[int, int]:
+    def guardar(cur: PostgresCursor) -> tuple[int, int]:
+        ids = sorted(valores)
+        if not ids:
+            return 0, 0
+
+        cur.execute(
+            """
+            SELECT id, estado, gol_local_real, gol_visitante_real, fecha_cierre
+            FROM partidos
+            WHERE id = ANY(%s)
+            ORDER BY id
+            FOR UPDATE
+            """,
+            (ids,),
+        )
+        partidos_actuales = {int(row[0]): row[1:] for row in cur.fetchall()}
+        guardados = 0
+        omitidos = 0
+
+        for partido_id in ids:
+            partido = partidos_actuales.get(partido_id)
+            if partido is None:
+                omitidos += 1
+                continue
+
+            estado, gol_local, gol_visitante, fecha_cierre = partido
+            if not _partido_admite_pronostico(
+                estado,
+                gol_local,
+                gol_visitante,
+                fecha_cierre,
+                datetime.now(TZ_AR),
+            ):
+                omitidos += 1
+                continue
+
+            gl, gv = valores[partido_id]
+            cur.execute(
+                """
+                INSERT INTO pronosticos (
+                    username, partido_id, pred_local, pred_visitante
+                )
+                SELECT %s, p.id, %s, %s
+                FROM partidos p
+                WHERE p.id = %s
+                  AND p.estado = 'pendiente'
+                  AND p.gol_local_real IS NULL
+                  AND p.gol_visitante_real IS NULL
+                  AND p.fecha_cierre >= clock_timestamp()
+                ON CONFLICT (username, partido_id) DO UPDATE SET
+                    pred_local     = EXCLUDED.pred_local,
+                    pred_visitante = EXCLUDED.pred_visitante,
+                    actualizado    = NOW()
+                RETURNING partido_id
+                """,
+                (username, gl, gv, partido_id),
+            )
+            if cur.fetchone():
+                guardados += 1
+            else:
+                omitidos += 1
+
+        return guardados, omitidos
+
+    return execute_transaction(guardar)
 
 
 # ---------------------------------------------------------------------------
@@ -798,6 +1304,15 @@ def render_sidebar(username: str) -> None:
 
         if warn := st.session_state.pop("sync_warning", None):
             st.warning(warn)
+        if warn_fs := st.session_state.pop("sync_warning_flashscore", None):
+            st.warning(warn_fs)
+
+        if ultima_str := leer_meta("last_sync_flashscore_utc"):
+            try:
+                dt_ar = datetime.fromisoformat(ultima_str).astimezone(TZ_AR)
+                st.caption(f"Última actualización Flashscore: {dt_ar:%d/%m %H:%M} ART")
+            except ValueError:
+                pass
 
         if username.lower() == ADMIN_USERNAME.lower():
             if st.button("🔄 Forzar actualización API-Football", key="btn_admin_sync", width="stretch"):
@@ -809,24 +1324,57 @@ def render_sidebar(username: str) -> None:
                 except Exception as e:
                     st.warning(f"No se pudo sincronizar con API-Football: {e}")
 
+            if st.button("🌐 Forzar actualización Flashscore", key="btn_admin_sync_fs", width="stretch"):
+                try:
+                    with st.spinner("Actualizando partidos y horarios desde Flashscore..."):
+                        stats = sincronizar_flashscore()
+                    guardar_meta("last_sync_flashscore_utc", datetime.now(timezone.utc).isoformat())
+                    msg = f"⚽ {stats['creados']} nuevos · {stats['actualizados']} actualizados."
+                    if stats.get("scraping_errores"):
+                        msg += " | Errores: " + "; ".join(stats["scraping_errores"])
+                    st.success(msg)
+                    st.rerun()
+                except Exception as e:
+                    st.warning(f"No se pudo sincronizar con Flashscore: {e}")
+
         stats = leer_df("SELECT estado, COUNT(*) AS cantidad FROM partidos GROUP BY estado")
         conteo = dict(zip(stats["estado"], stats["cantidad"])) if not stats.empty else {}
-        c1, c2 = st.columns(2)
+        c1, c2, c3 = st.columns(3)
         c1.metric("🥅 Pendientes", int(conteo.get("pendiente", 0)))
-        c2.metric("🏆 Jugados", int(conteo.get("finalizado", 0)))
+        c2.metric("⏱️ En juego", int(conteo.get("en_juego", 0)))
+        c3.metric("🏆 Jugados", int(conteo.get("finalizado", 0)))
 
 
 def tab_mis_pronosticos(username: str) -> None:
     pendientes = leer_df(
         """
-        SELECT id, fecha_matchday, equipo_local, equipo_visitante
+        SELECT id, fecha_matchday, fecha_cierre, fecha_inicio_utc,
+               equipo_local, equipo_visitante
         FROM partidos
-        WHERE estado = 'pendiente' AND gol_local_real IS NULL
-        ORDER BY fecha_matchday, id
+        WHERE estado = 'pendiente'
+          AND gol_local_real IS NULL
+          AND gol_visitante_real IS NULL
+        ORDER BY COALESCE(fecha_cierre, fecha_inicio_utc) ASC NULLS LAST, id
         """
     )
 
-    if pendientes.empty:
+    # Separar entre abiertos (se puede pronosticar) y cerrados (ya empezó o pasó el cierre).
+    abiertos = []
+    cerrados = []
+    ahora_ar = datetime.now(TZ_AR)
+    for p in pendientes.itertuples():
+        if _partido_admite_pronostico(
+            "pendiente",
+            None,
+            None,
+            getattr(p, "fecha_cierre", None),
+            ahora_ar,
+        ):
+            abiertos.append(p)
+        else:
+            cerrados.append(p)
+
+    if not abiertos and not cerrados:
         with st.container(border=True, key="card_sin_partidos"):
             st.info(
                 "No hay partidos pendientes en este momento. La app actualiza el fixture desde API-Football automáticamente cada 15 minutos.",
@@ -843,11 +1391,26 @@ def tab_mis_pronosticos(username: str) -> None:
         for r in previos_df.itertuples()
     }
 
-    st.caption(f"🎯 Cargá tu marcador para los **{len(pendientes)}** partidos abiertos:")
+    total_disponibles = len(abiertos) + len(cerrados)
+    st.caption(
+        f"🎯 Cargá tu marcador para los **{len(abiertos)}** partido(s) abierto(s) "
+        f"de {total_disponibles} pendiente(s)."
+    )
+
+    if cerrados:
+        with st.container(border=True, key="card_cerrados"):
+            st.caption("⏱️ Partidos ya cerrados (no se pueden editar):")
+            for p in cerrados:
+                st.html(
+                    f'<div class="match-date-badge">'
+                    f'🔒 {html.escape(str(p.fecha_matchday))} — '
+                    f'{html.escape(str(p.equipo_local))} vs {html.escape(str(p.equipo_visitante))}'
+                    f'</div>'
+                )
 
     with st.container(key="form_pronosticos_box"):
         with st.form("form_pronosticos"):
-            for p in pendientes.itertuples():
+            for p in abiertos:
                 gl_prev, gv_prev = previos.get(int(p.id), (0, 0))
                 with st.container(border=True, key=f"card_match_{p.id}"):
                     st.html(f'<div class="match-date-badge">🥅 {html.escape(str(p.fecha_matchday))}</div>')
@@ -877,21 +1440,22 @@ def tab_mis_pronosticos(username: str) -> None:
             guardar = st.form_submit_button("⚽ Guardar mis pronósticos", width="stretch")
 
     if guardar:
-        for p in pendientes.itertuples():
-            gl = int(st.session_state[f"pl_{p.id}"])
-            gv = int(st.session_state[f"pv_{p.id}"])
-            execute_query(
-                """
-                INSERT INTO pronosticos (username, partido_id, pred_local, pred_visitante)
-                VALUES (%s, %s, %s, %s)
-                ON CONFLICT (username, partido_id) DO UPDATE SET
-                    pred_local     = EXCLUDED.pred_local,
-                    pred_visitante = EXCLUDED.pred_visitante,
-                    actualizado    = NOW()
-                """,
-                (username, int(p.id), gl, gv),
+        valores = {
+            int(p.id): (
+                int(st.session_state[f"pl_{p.id}"]),
+                int(st.session_state[f"pv_{p.id}"]),
             )
-        st.success(f"🔥 ¡Listo, **{username}**! Se guardaron {len(pendientes)} pronóstico(s).")
+            for p in abiertos
+        }
+        guardados, omitidos = _guardar_pronosticos_en_lote(username, valores)
+
+        if omitidos:
+            st.warning(
+                f"⚠️ Se guardaron {guardados} pronóstico(s). "
+                f"{omitidos} se omitieron porque el partido cerró o cambió de estado."
+            )
+        else:
+            st.success(f"🔥 ¡Listo, **{username}**! Se guardaron {guardados} pronóstico(s).")
 
 
 def tab_tabla_posiciones() -> None:
@@ -970,6 +1534,7 @@ def main() -> None:
         st.success(msg)
 
     auto_sincronizar_con_throttle()
+    auto_sincronizar_flashscore_con_throttle()
     render_sidebar(username)
 
     tab1, tab2 = st.tabs(["🎯 Mis Pronósticos", "🏆 Tabla de Posiciones"])
