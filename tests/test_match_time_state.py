@@ -1,11 +1,26 @@
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import app
 
 
 class MatchTimeAndStateTests(unittest.TestCase):
+    class FakeCursor:
+        def __init__(self):
+            self.statements = []
+            self.rowcount = 1
+            self._next_row = None
+
+        def execute(self, query, params=None):
+            self.statements.append((query, params))
+            self._next_row = (-4,) if "MIN(id)" in query else None
+
+        def fetchone(self):
+            row = self._next_row
+            self._next_row = None
+            return row
+
     def test_connection_honors_explicit_sslmode_for_local_postgres(self):
         database_url = "postgresql://postgres:dev@127.0.0.1:5432/prode_dev?sslmode=disable"
 
@@ -87,20 +102,175 @@ class MatchTimeAndStateTests(unittest.TestCase):
             "01/02 03:00",
         )
 
-    def test_prediction_deadline_is_inclusive_until_exact_close(self):
+    def test_prediction_deadline_is_exclusive_at_exact_close(self):
         cierre = datetime(2026, 2, 1, 6, 0, tzinfo=timezone.utc)
+        apertura = cierre - timedelta(hours=1)
         partido = ("pendiente", None, None, cierre)
 
         self.assertTrue(
             app._partido_admite_pronostico(
-                *partido, ahora_ar=cierre - timedelta(microseconds=1)
+                *partido,
+                ahora_ar=cierre - timedelta(microseconds=1),
+                fecha_apertura=apertura,
             )
         )
-        self.assertTrue(app._partido_admite_pronostico(*partido, ahora_ar=cierre))
         self.assertFalse(
             app._partido_admite_pronostico(
-                *partido, ahora_ar=cierre + timedelta(microseconds=1)
+                *partido, ahora_ar=cierre, fecha_apertura=apertura
             )
+        )
+        self.assertFalse(
+            app._partido_admite_pronostico(
+                *partido,
+                ahora_ar=cierre + timedelta(microseconds=1),
+                fecha_apertura=apertura,
+            )
+        )
+
+    def test_prediction_window_starts_inclusively_and_closes_exclusively(self):
+        apertura = datetime(2026, 2, 1, 3, 0, tzinfo=timezone.utc)
+        cierre = apertura + timedelta(hours=2)
+
+        self.assertFalse(
+            app._partido_admite_pronostico(
+                "pendiente",
+                None,
+                None,
+                cierre,
+                apertura - timedelta(microseconds=1),
+                apertura,
+            )
+        )
+        self.assertTrue(
+            app._partido_admite_pronostico(
+                "pendiente", None, None, cierre, apertura, apertura
+            )
+        )
+        self.assertFalse(
+            app._partido_admite_pronostico(
+                "pendiente", None, None, cierre, cierre, apertura
+            )
+        )
+
+    def test_admin_datetime_input_is_normalized_from_argentina_time_to_utc(self):
+        local = app._fecha_hora_ar_a_utc(
+            datetime(2026, 2, 1).date(),
+            datetime(2026, 2, 1, 3, 30).time(),
+        )
+
+        self.assertEqual(local, datetime(2026, 2, 1, 6, 30, tzinfo=timezone.utc))
+
+    def test_admin_schedule_requires_open_before_close_before_kickoff(self):
+        apertura = datetime(2026, 2, 1, 3, 0, tzinfo=timezone.utc)
+        cierre = apertura + timedelta(hours=2)
+        inicio = cierre + timedelta(minutes=30)
+
+        app._validar_horarios_partido(apertura, cierre, inicio)
+        with self.assertRaisesRegex(ValueError, "anterior al cierre"):
+            app._validar_horarios_partido(cierre, cierre, inicio)
+        with self.assertRaisesRegex(ValueError, "posterior al inicio"):
+            app._validar_horarios_partido(apertura, inicio, cierre)
+
+    def test_open_and_closed_admin_status_is_derived_from_the_time_window(self):
+        apertura = datetime(2026, 2, 1, 3, 0, tzinfo=timezone.utc)
+        cierre = apertura + timedelta(hours=2)
+
+        self.assertEqual(
+            app._estado_visible_partido(
+                "pendiente", apertura, cierre, apertura - timedelta(seconds=1)
+            ),
+            "cerrado",
+        )
+        self.assertEqual(
+            app._estado_visible_partido("pendiente", apertura, cierre, apertura),
+            "abierto",
+        )
+        self.assertEqual(
+            app._estado_visible_partido("pendiente", apertura, cierre, cierre),
+            "cerrado",
+        )
+
+    def test_admin_create_uses_negative_id_and_stores_schedule_in_utc(self):
+        cursor = self.FakeCursor()
+        inicio = datetime(2026, 2, 1, 12, 0, tzinfo=app.TZ_AR)
+        apertura = inicio - timedelta(days=1)
+        cierre = inicio - timedelta(minutes=30)
+
+        with patch.object(
+            app, "execute_transaction", side_effect=lambda operation: operation(cursor)
+        ):
+            partido_id = app.guardar_partido_admin(
+                fecha_matchday="Liga · Fecha 1",
+                equipo_local="Local",
+                equipo_visitante="Visitante",
+                fecha_apertura=apertura,
+                fecha_cierre=cierre,
+                fecha_inicio=inicio,
+                estado_admin="Abierto/cerrado (según fechas)",
+                gol_local_real=0,
+                gol_visitante_real=0,
+            )
+
+        self.assertEqual(partido_id, -4)
+        insert_sql, params = cursor.statements[-1]
+        self.assertIn("gestion_manual", insert_sql)
+        self.assertEqual(params[0], -4)
+        self.assertEqual(params[2], inicio.astimezone(timezone.utc))
+        self.assertEqual(params[3], apertura.astimezone(timezone.utc))
+        self.assertEqual(params[4], cierre.astimezone(timezone.utc))
+        self.assertEqual(params[-3:], (None, None, "pendiente"))
+
+    def test_finalized_admin_match_requires_both_real_goals(self):
+        inicio = datetime(2026, 2, 1, 12, 0, tzinfo=app.TZ_AR)
+
+        with patch.object(app, "execute_transaction") as execute:
+            with self.assertRaisesRegex(ValueError, "requiere ambos goles"):
+                app.guardar_partido_admin(
+                    fecha_matchday="Liga · Fecha 1",
+                    equipo_local="Local",
+                    equipo_visitante="Visitante",
+                    fecha_apertura=inicio - timedelta(days=1),
+                    fecha_cierre=inicio - timedelta(minutes=30),
+                    fecha_inicio=inicio,
+                    estado_admin="Finalizado",
+                    gol_local_real=None,
+                    gol_visitante_real=1,
+                )
+
+        execute.assert_not_called()
+
+    def test_admin_delete_removes_selected_match_and_reports_cascaded_predictions(self):
+        cursor = Mock()
+        cursor.fetchone.side_effect = [(42,), (3,)]
+        cursor.rowcount = 1
+
+        with patch.object(
+            app, "execute_transaction", side_effect=lambda operation: operation(cursor)
+        ):
+            cantidad = app.eliminar_partido_admin(42)
+
+        self.assertEqual(cantidad, 3)
+        self.assertEqual(cursor.execute.call_args.args[1], (42,))
+        self.assertEqual(
+            cursor.execute.call_args.args[0],
+            "DELETE FROM partidos WHERE id = %s",
+        )
+
+    def test_admin_delete_missing_match_does_not_issue_delete(self):
+        cursor = Mock()
+        cursor.fetchone.return_value = None
+
+        with (
+            patch.object(
+                app, "execute_transaction", side_effect=lambda operation: operation(cursor)
+            ),
+            self.assertRaisesRegex(ValueError, "ya no existe"),
+        ):
+            app.eliminar_partido_admin(42)
+
+        cursor.execute.assert_called_once_with(
+            "SELECT id FROM partidos WHERE id = %s FOR UPDATE",
+            (42,),
         )
 
     def test_non_pending_states_do_not_accept_predictions(self):
@@ -133,6 +303,27 @@ class MatchTimeAndStateTests(unittest.TestCase):
         self.assertFalse(
             app._partido_admite_pronostico(
                 "pendiente", None, 0, cierre, ahora
+            )
+        )
+        self.assertFalse(
+            app._partido_admite_pronostico(
+                "pendiente", None, None, cierre, ahora
+            )
+        )
+
+    def test_prediction_window_compares_equivalent_art_and_utc_instants(self):
+        apertura_utc = datetime(2026, 2, 1, 6, 0, tzinfo=timezone.utc)
+        cierre_utc = apertura_utc + timedelta(hours=1)
+        ahora_art = datetime(2026, 2, 1, 3, 0, tzinfo=app.TZ_AR)
+
+        self.assertTrue(
+            app._partido_admite_pronostico(
+                "pendiente",
+                None,
+                None,
+                cierre_utc,
+                ahora_art,
+                apertura_utc,
             )
         )
 
