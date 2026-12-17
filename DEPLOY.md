@@ -22,10 +22,13 @@ Configurá los secretos en Render → servicio → Environment. No pegues creden
 | `CIERRE_PRONOSTICOS_MINUTOS_ANTES` | Opcional | Minutos antes del inicio para cerrar pronósticos; por defecto `0`. |
 | `FLASHSCORE_URL_BASE` | Opcional | URL base de Flashscore. |
 | `FLASHSCORE_THROTTLE_MINUTOS` | Opcional | Intervalo mínimo de sincronización de Flashscore; por defecto `15`. |
+| `FLASHSCORE_AUTO_SYNC` | Opcional | Habilita la consulta automática de Flashscore al iniciar/refrescar; desactivada por defecto. El botón admin continúa disponible. |
 | `FLASHSCORE_LIGAS` | Opcional | Ligas separadas por coma para filtrar partidos. |
 | `FLASHSCORE_EQUIPOS` | Opcional | Equipos separados por coma para filtrar partidos. |
 
 `render.yaml` marca `DATABASE_URL`, `API_FOOTBALL_KEY` y `GROUP_CODE` como variables que se configuran fuera del repositorio. No guardes sus valores en este documento.
+
+Flashscore funciona como respaldo opcional. Si el sitio devuelve 0 partidos o falla el parseo, la base no se modifica; usá la gestión manual de partidos del panel admin.
 
 ## Antes del primer despliegue
 

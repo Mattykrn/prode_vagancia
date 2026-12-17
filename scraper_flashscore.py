@@ -44,9 +44,9 @@ USER_AGENT = (
     "AppleWebKit/537.36 (KHTML, like Gecko) "
     "Chrome/120.0.0.0 Safari/537.36"
 )
-REQUEST_TIMEOUT = 15
-MAX_RETRIES = 2
-RETRY_BACKOFF_SEGUNDOS = 2
+REQUEST_TIMEOUT = 8
+MAX_RETRIES = 1
+RETRY_BACKOFF_SEGUNDOS = 1
 
 # Prefijo para claves únicas generadas por este módulo.
 CLAVE_PREFIJO = "fs__"
@@ -102,6 +102,7 @@ class ResultadoScraping:
     total_encontrado: int = 0
     total_valido: int = 0
     fuente: str = "flashscore"
+    diagnostico: str = ""
 
     @property
     def ok(self) -> bool:
@@ -292,8 +293,10 @@ def obtener_html_flashscore(url: str, params: Optional[dict] = None) -> tuple[Op
             )
             if resp.status_code == 429:
                 ultimo_error = "Rate limit de Flashscore (HTTP 429)"
-                time.sleep(RETRY_BACKOFF_SEGUNDOS * (intento + 1))
-                continue
+                if intento < MAX_RETRIES:
+                    time.sleep(RETRY_BACKOFF_SEGUNDOS * (intento + 1))
+                    continue
+                return None, ultimo_error
             if resp.status_code >= 400:
                 ultimo_error = f"HTTP {resp.status_code} consultando Flashscore"
                 return None, ultimo_error
@@ -314,7 +317,10 @@ def obtener_html_flashscore(url: str, params: Optional[dict] = None) -> tuple[Op
 # Extracción de partidos desde HTML
 # ---------------------------------------------------------------------------
 
-def _buscar_json_embebido(html: str) -> list[dict]:
+def _buscar_json_embebido(
+    html: str,
+    errores: Optional[list[str]] = None,
+) -> list[dict]:
     """Intenta extraer objetos JSON embebidos en scripts (__NEXT_DATA__, etc.).
 
     Flashscore renderiza gran parte del contenido por JS, pero a veces deja
@@ -334,7 +340,13 @@ def _buscar_json_embebido(html: str) -> list[dict]:
                 datos = json.loads(bloque)
                 if isinstance(datos, dict):
                     objetos.append(datos)
-            except Exception:
+                elif errores is not None:
+                    errores.append("El bloque JSON embebido no contiene un objeto.")
+            except json.JSONDecodeError as exc:
+                if errores is not None:
+                    errores.append(
+                        f"JSON embebido inválido en posición {exc.pos}: {exc.msg}."
+                    )
                 continue
     return objetos
 
@@ -487,29 +499,49 @@ def _extraer_partidos_regex(html: str) -> list[PartidoFlashscore]:
 def extraer_partidos_desde_html(
     html: str,
     filtro: FiltroRelevancia,
+    diagnosticos: Optional[list[str]] = None,
 ) -> list[PartidoFlashscore]:
     """Extrae partidos del HTML de Flashscore usando varias estrategias."""
     if not html:
+        if diagnosticos is not None:
+            diagnosticos.append("La respuesta HTML está vacía.")
         return []
 
     partidos: list[PartidoFlashscore] = []
+    errores_json: list[str] = []
 
     try:
-        objetos_json = _buscar_json_embebido(html)
+        objetos_json = _buscar_json_embebido(html, errores_json)
         partidos_json = _extraer_partidos_desde_json(objetos_json, filtro)
         if partidos_json:
             logger.info("Partidos extraídos desde JSON embebido: %d", len(partidos_json))
             partidos.extend(partidos_json)
-    except Exception as exc:  # pragma: no cover
+        if diagnosticos is not None:
+            diagnosticos.append(
+                f"JSON embebido: {len(objetos_json)} bloque(s), "
+                f"{len(partidos_json)} partido(s) extraído(s)."
+            )
+            diagnosticos.extend(errores_json)
+    except Exception as exc:  # pragma: no cover - respuesta inesperada del sitio
         logger.warning("Fallo extrayendo JSON embebido: %s", exc)
+        if diagnosticos is not None:
+            diagnosticos.append(f"Error leyendo JSON embebido: {type(exc).__name__}: {exc}")
 
     if not partidos:
         try:
             logger.info("JSON embebido no disponible; usando regex fallback sobre HTML.")
             partidos_regex = _extraer_partidos_regex(html)
             partidos.extend(partidos_regex)
+            if diagnosticos is not None:
+                diagnosticos.append(
+                    f"Regex fallback: {len(partidos_regex)} coincidencia(s)."
+                )
         except Exception as exc:  # pragma: no cover
             logger.warning("Fallo extrayendo por regex: %s", exc)
+            if diagnosticos is not None:
+                diagnosticos.append(
+                    f"Error en regex fallback: {type(exc).__name__}: {exc}"
+                )
 
     return partidos
 
@@ -581,16 +613,30 @@ def obtener_partidos_del_dia(
 
     # Flashscore es una SPA; la URL base puede no devolver los partidos en HTML crudo.
     # Se intenta la URL base y, si falla, se registra el error sin romper la app.
-    html, error = obtener_html_flashscore(url_base)
+    try:
+        html, error = obtener_html_flashscore(url_base)
+    except Exception as exc:  # pragma: no cover - red/cliente inesperado
+        error = f"Error inesperado consultando Flashscore ({type(exc).__name__}): {exc}"
+        html = None
     if error:
         resultado.errores.append(error)
+        resultado.diagnostico = error
         logger.error("No se pudo obtener HTML de Flashscore: %s", error)
         return resultado
 
+    diagnosticos_parseo: list[str] = []
     try:
-        partidos_crudos = extraer_partidos_desde_html(html, filtro)
+        partidos_crudos = extraer_partidos_desde_html(
+            html or "",
+            filtro,
+            diagnosticos_parseo,
+        )
     except Exception as exc:  # pragma: no cover - parseo defensivo
-        resultado.errores.append(f"Error parseando HTML de Flashscore: {exc}")
+        error_parseo = (
+            f"Error parseando HTML de Flashscore ({type(exc).__name__}): {exc}"
+        )
+        resultado.errores.append(error_parseo)
+        resultado.diagnostico = error_parseo
         logger.exception("Error parseando HTML de Flashscore")
         return resultado
 
@@ -610,6 +656,21 @@ def obtener_partidos_del_dia(
 
     resultado.partidos = partidos_validos
     resultado.total_valido = len(partidos_validos)
+    resumen = (
+        f"Encontrados: {resultado.total_encontrado} | "
+        f"Válidos tras filtros: {resultado.total_valido}."
+    )
+    if resultado.total_encontrado == 0:
+        resumen += (
+            f" Flashscore respondió con {len(html or '')} caracteres HTML, "
+            "pero no se detectaron partidos; puede ser contenido dinámico, "
+            "bloqueo del sitio o un cambio de formato."
+        )
+    elif resultado.total_valido == 0:
+        resumen += " Ningún partido extraído superó los filtros o la validación."
+    if diagnosticos_parseo:
+        resumen += " " + " ".join(diagnosticos_parseo)
+    resultado.diagnostico = resumen
     return resultado
 
 
@@ -666,8 +727,12 @@ if __name__ == "__main__":  # pragma: no cover
     )
 
     res = obtener_partidos_del_dia(filtro=filtro)
-    print(f"Encontrados: {res.total_encontrado} | Válidos: {res.total_valido}")
-    print(f"Errores: {res.errores}")
+    if res.diagnostico and res.diagnostico not in res.errores:
+        print(f"Diagnóstico: {res.diagnostico}")
+    if not res.diagnostico and not res.errores:
+        print(f"Encontrados: {res.total_encontrado} | Válidos: {res.total_valido}")
+    for error in res.errores:
+        print(f"Error: {error}")
     for p in res.partidos[:10]:
         print(
             f"[{p.clave_unica}] {p.equipo_local} vs {p.equipo_visitante} "
