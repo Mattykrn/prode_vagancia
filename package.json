@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
+    "vercel-build": "npm run build",
     "start": "next start",
     "lint": "next lint",
     "test": "node --test src/lib/scoring.test.ts src/lib/bulk-match-parser.test.ts"

@@ -145,9 +145,37 @@ AS $$
   );
 $$;
 
-CREATE OR REPLACE FUNCTION public.calculate_points_sql(
-  p_pred_home INTEGER,
-  p_pred_away INTEGER,
+--
+-- Verifica si la ventana de apuestas sigue abierta para un partido puntual.
+-- Se compara en instantes absolutos (TIMESTAMPTZ se guarda en UTC), así que no
+-- depende de la zona horaria del cliente ni del servidor:
+--   - Se cierra cuando ya se alcanzó el kickoff del propio partido.
+--   - Se cierra cuando ya se alcanzó el kickoff más temprano de toda la fecha,
+--     aunque este partido en particular todavía no haya arrancado.
+CREATE OR REPLACE FUNCTION public.is_betting_window_open(
+  p_matchday_id UUID,
+  p_kickoff_time TIMESTAMPTZ
+)
+RETURNS BOOLEAN
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT
+    p_kickoff_time IS NOT NULL
+    AND NOW() < p_kickoff_time
+    AND NOW() < COALESCE(
+      (
+        SELECT MIN(m2.kickoff_time)
+        FROM public.matches m2
+        WHERE m2.matchday_id = p_matchday_id
+      ),
+      p_kickoff_time
+    );
+$$;
+
+--
   p_actual_home INTEGER,
   p_actual_away INTEGER
 )
@@ -624,6 +652,7 @@ CREATE POLICY "predictions_insert_in_window"
         AND NOW() >= md.opens_at
         AND (md.closes_at IS NULL OR NOW() < md.closes_at)
         AND m.status = 'SCHEDULED'
+        AND public.is_betting_window_open(m.matchday_id, m.kickoff_time)
     )
   );
 
@@ -644,6 +673,7 @@ CREATE POLICY "predictions_update_in_window"
         AND NOW() >= md.opens_at
         AND (md.closes_at IS NULL OR NOW() < md.closes_at)
         AND m.status = 'SCHEDULED'
+        AND public.is_betting_window_open(m.matchday_id, m.kickoff_time)
     )
   )
   WITH CHECK (
@@ -659,6 +689,7 @@ CREATE POLICY "predictions_update_in_window"
         AND NOW() >= md.opens_at
         AND (md.closes_at IS NULL OR NOW() < md.closes_at)
         AND m.status = 'SCHEDULED'
+        AND public.is_betting_window_open(m.matchday_id, m.kickoff_time)
     )
   );
 

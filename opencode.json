@@ -45,7 +45,12 @@
       "xargs *": "allow",
       "node *": "allow",
       "wc *": "allow",
-      "git reset *": "allow"
+      "git reset *": "allow",
+      "which *": "allow",
+      "pip install *": "allow",
+      "pkill *": "allow",
+      "sleep *": "allow",
+      "nohup *": "allow"
     },
     "external_directory": {
       "/tmp/*": "allow"

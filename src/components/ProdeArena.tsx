@@ -92,7 +92,7 @@ export function ProdeArena({
   const [countdownText, setCountdownText] = useState<string>('');
   const [countdownInitialized, setCountdownInitialized] = useState(false);
 
-  // Initialize countdown after first client render
+  // Initialize countdown after first client render (100ms delay lets hydration complete)
   useEffect(() => {
     if (!matchday?.closes_at || countdownInitialized) return;
 
@@ -111,6 +111,13 @@ export function ProdeArena({
       return () => clearTimeout(timer);
     }
   }, [matchday?.closes_at, countdownInitialized]);
+
+  // Ensure countdown stays initialized after first render
+  useEffect(() => {
+    if (countdownInitialized) {
+      setShowCountdown(true);
+    }
+  }, [countdownInitialized]);
 
   return (
     <main className="mx-auto min-h-screen max-w-xl bg-zinc-950 px-4 pb-28 pt-4 text-zinc-100">
@@ -169,17 +176,11 @@ export function ProdeArena({
             <span className="text-amber-400 text-xl font-black">⏳</span>
             {showCountdown && matchday?.closes_at && (
               <span className="text-sm text-zinc-300">
-                Cierre global a las{' '}
+                Cierre global{' '}
                 <span className="font-mono text-amber-400" suppressHydrationWarning>
-                  {new Date(matchday.closes_at).toLocaleTimeString('es-AR', {
-                    hour: '2-digit',
-                    minute: '2-digit',
-                  })} hs (ARG)
-                </span>
-                hace falta{' '}
-                <span className="font-mono text-amber-400">
                   {countdownText}
                 </span>
+                hace falta
               </span>
             )}
           </div>

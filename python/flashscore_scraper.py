@@ -287,31 +287,50 @@ def get_weekly_match_priority(date: datetime) -> dict:
     return {"priority": "league", "competition_type": "Liga"}
 
 
-def get_fallback_matches(priority: str) -> dict:
+def get_fallback_matches(priority: str, base_date: datetime | None = None) -> dict:
     """1° respaldo juveniles Sub-20, 2° respaldo 10 partidos de NBA."""
+    reference = base_date or datetime.now(ARGENTINA_TZ)
     if priority == "sub-20":
-        return {
-            "matches": [
-                {"competition_name": "Sudamericano Sub-20", "home_team": "Argentina Sub-20", "away_team": "Brasil Sub-20", "kickoff_iso": "2025-01-15T20:00:00-03:00"},
-                {"competition_name": "Clasificación Sudamericana Sub-20", "home_team": "Uruguay Sub-20", "away_team": "Colombia Sub-20", "kickoff_iso": "2025-01-16T18:00:00-03:00"},
-                {"competition_name": "Torneio Internacional Sub-20", "home_team": "Paraguay Sub-20", "away_team": "Perú Sub-20", "kickoff_iso": "2025-01-17T20:00:00-03:00"},
-                {"competition_name": "Amistoso Sudamericano Sub-20", "home_team": "Ecuador Sub-20", "away_team": "Venezuela Sub-20", "kickoff_iso": "2025-01-18T16:00:00-03:00"},
-                {"competition_name": "Copa Juvenil Norteamericana", "home_team": "México Sub-20", "away_team": "Estados Unidos Sub-20", "kickoff_iso": "2025-01-19T17:00:00-03:00"},
-            ],
-            "reason": "1° respaldo: selecciones juveniles (Sub-20)",
-        }
-    if priority == "nba":
-        return {
-            "matches": [
-                {"competition_name": "NBA", "home_team": "Lakers", "away_team": "Celtics", "kickoff_iso": "2025-01-15T20:30:00-03:00"},
-                {"competition_name": "NBA", "home_team": "Warriors", "away_team": "Heat", "kickoff_iso": "2025-01-16T21:00:00-03:00"},
-                {"competition_name": "NBA", "home_team": "Bulls", "away_team": "Nuggets", "kickoff_iso": "2025-01-17T21:30:00-03:00"},
-                {"competition_name": "NBA", "home_team": "Spurs", "away_team": "76ers", "kickoff_iso": "2025-01-18T20:00:00-03:00"},
-                {"competition_name": "NBA", "home_team": "Bucks", "away_team": "Raptors", "kickoff_iso": "2025-01-20T21:00:00-03:00"},
-            ],
-            "reason": "2° respaldo: partidos de NBA",
-        }
-    return {"matches": [], "reason": "Sin fallback disponible"}
+        teams = [
+            ("Argentina Sub-20", "Brasil Sub-20"),
+            ("Uruguay Sub-20", "Colombia Sub-20"),
+            ("Paraguay Sub-20", "Perú Sub-20"),
+            ("Ecuador Sub-20", "Venezuela Sub-20"),
+            ("México Sub-20", "Estados Unidos Sub-20"),
+        ]
+        matches = []
+        for index, (home, away) in enumerate(teams):
+            kickoff = (reference + timedelta(days=index + 1)).replace(hour=20, minute=0, second=0, microsecond=0)
+            matches.append({
+                "competition_name": "Sudamericano Sub-20",
+                "home_team": home,
+                "away_team": away,
+                "kickoff_iso": kickoff.isoformat(),
+                "status": "Por programar",
+            })
+        reason = "1° respaldo: selecciones juveniles (Sub-20)"
+    elif priority == "nba":
+        teams = [
+            ("Lakers", "Celtics"),
+            ("Warriors", "Heat"),
+            ("Bulls", "Nuggets"),
+            ("Spurs", "76ers"),
+            ("Bucks", "Raptors"),
+        ]
+        matches = []
+        for index, (home, away) in enumerate(teams):
+            kickoff = (reference + timedelta(days=index + 1)).replace(hour=20, minute=30, second=0, microsecond=0)
+            matches.append({
+                "competition_name": "NBA",
+                "home_team": home,
+                "away_team": away,
+                "kickoff_iso": kickoff.isoformat(),
+                "status": "Por programar",
+            })
+        reason = "2° respaldo: partidos de NBA"
+    else:
+        return {"matches": [], "reason": "Sin fallback disponible"}
+    return {"matches": matches, "reason": reason}
 
 
 # ============================================================================
@@ -421,17 +440,24 @@ def get_matches_for_prode(date: datetime | None = None) -> list[dict]:
         fallback_nba = get_fallback_matches("nba")
         filtered_matches.extend(fallback_nba["matches"])
 
-    # Completar con placeholders si todavía falta cupo (nunca debería ocurrir)
-    while len(filtered_matches) < 15:
-        filtered_matches.append(
-            {
-                "competition_name": "Partido amistoso",
-                "home_team": "Equipo Local",
-                "away_team": "Equipo Visitante",
-                "kickoff_iso": datetime.now(ARGENTINA_TZ).isoformat(),
-                "status": "Por programar",
-            }
-        )
+    # Completar con partidos dinámicos si todavía falta cupo
+    extra_teams = [
+        ("Argentina", "Brasil"),
+        ("Uruguay", "Colombia"),
+        ("Paraguay", "Perú"),
+        ("Ecuador", "Venezuela"),
+        ("México", "Estados Unidos"),
+    ]
+    while len(filtered_matches) < 15 and extra_teams:
+        home, away = extra_teams.pop(0)
+        kickoff = datetime.now(ARGENTINA_TZ) + timedelta(hours=len(filtered_matches) * 6 + 6)
+        filtered_matches.append({
+            "competition_name": "Amistoso Sub-20",
+            "home_team": home,
+            "away_team": away,
+            "kickoff_iso": kickoff.isoformat(),
+            "status": "Por programar",
+        })
 
     return filtered_matches[:15]
 
