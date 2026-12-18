@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import importlib
 import ipaddress
 import os
 from datetime import date, datetime, time, timedelta, timezone
@@ -102,7 +103,22 @@ def aplicar_estilos_futboleros() -> None:
     """Inyecta estilos de cancha, cards con sombra, botones verdes y marcadores."""
     st.html(
         """
+        <!-- PWA: meta tags y manifest -->
+        <link rel="manifest" href="/static/manifest.json">
+        <meta name="theme-color" content="#2d5a27">
+        <meta name="apple-mobile-web-app-capable" content="yes">
+        <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+        <meta name="apple-mobile-web-app-title" content="Prode Vagancia">
+        <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+        <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
         <style>
+        html, body {
+            overflow-x: hidden !important;
+        }
+        .block-container {
+            max-width: 100% !important;
+            padding: 0.5rem 0.75rem !important;
+        }
         .potrero-hero {
             background: linear-gradient(135deg, #163313 0%, #2d5a27 55%, #1e4219 100%);
             border: 2px solid #d4af37;
@@ -205,6 +221,28 @@ def aplicar_estilos_futboleros() -> None:
             padding: 0.15rem 0.7rem;
             margin-bottom: 0.5rem;
         }
+        .match-pred-badge {
+            display: inline-block;
+            font-size: 0.86rem;
+            font-weight: 700;
+            color: #f7dc6f;
+            background: rgba(212, 175, 55, 0.14);
+            border: 1px solid rgba(212, 175, 55, 0.5);
+            border-radius: 999px;
+            padding: 0.22rem 0.75rem;
+            margin-top: 0.45rem;
+        }
+        .match-pred-empty {
+            display: inline-block;
+            font-size: 0.84rem;
+            font-weight: 600;
+            color: #a9c4a6;
+            background: rgba(255, 255, 255, 0.05);
+            border: 1px solid #2a4d2c;
+            border-radius: 999px;
+            padding: 0.22rem 0.75rem;
+            margin-top: 0.45rem;
+        }
         .league-table {
             width: 100%;
             border-collapse: collapse;
@@ -252,6 +290,25 @@ def aplicar_estilos_futboleros() -> None:
             font-size: 0.9rem;
         }
         </style>
+        <!-- PWA: registro seguro del Service Worker (solo HTTPS o localhost) -->
+        <script>
+        (function () {
+            var isSecure = window.isSecureContext || window.location.hostname === "localhost" ||
+                window.location.hostname === "127.0.0.1";
+            if (!isSecure || !("serviceWorker" in navigator)) {
+                return;
+            }
+            window.addEventListener("load", function () {
+                navigator.serviceWorker.register("/static/sw.js")
+                    .then(function (registration) {
+                        // console.log("SW registrado:", registration.scope);
+                    })
+                    .catch(function (error) {
+                        // console.error("Fallo al registrar SW:", error);
+                    });
+            });
+        })();
+        </script>
         """
     )
 
@@ -1021,11 +1078,13 @@ def auto_sincronizar_con_throttle() -> None:
 def _clave_flashscore_a_id(clave_unica: str) -> int:
     """Convierte una clave_unica de Flashscore en un id numérico BIGINT estable.
 
-    Usa los primeros 8 bytes del SHA-256 y les suma un offset para no colisionar
-    con los ids de API-Football (1_000_000_000 + fixture_id).
+    Usa los primeros 62 bits del SHA-256 y les suma un offset para mantenerse
+    siempre dentro del rango positivo de BIGINT con signo de PostgreSQL (<= 2^63 - 1)
+    y no colisionar con los ids de API-Football (1_000_000_000 + fixture_id).
     """
     digest = hashlib.sha256(clave_unica.encode("utf-8")).digest()
-    return FLASHSCORE_ID_OFFSET + int.from_bytes(digest[:8], "big")
+    valor_62_bits = int.from_bytes(digest[:8], "big") & ((1 << 62) - 1)
+    return FLASHSCORE_ID_OFFSET + valor_62_bits
 
 
 def _mapear_estado_flashscore_a_partido(estado: str) -> str:
@@ -1229,12 +1288,30 @@ def auto_sincronizar_flashscore_con_throttle() -> None:
         st.session_state["sync_warning_flashscore"] = f"No se pudo sincronizar con Flashscore: {e}"
 
 
-def _normalizar_fecha_utc(fecha: datetime | None) -> datetime | None:
+def _parsear_fecha_flexible(fecha: datetime | str | None) -> datetime | None:
+    """Convierte datetime, pd.Timestamp o ISO string a datetime (o None si falta)."""
     if fecha is None or pd.isna(fecha):
         return None
-    if fecha.tzinfo is None:
-        fecha = fecha.replace(tzinfo=timezone.utc)
-    return fecha.astimezone(timezone.utc)
+    if isinstance(fecha, str):
+        texto = fecha.strip()
+        if not texto:
+            return None
+        try:
+            fecha = datetime.fromisoformat(texto.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if isinstance(fecha, pd.Timestamp):
+        fecha = fecha.to_pydatetime()
+    return fecha
+
+
+def _normalizar_fecha_utc(fecha: datetime | str | None) -> datetime | None:
+    dt = _parsear_fecha_flexible(fecha)
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
 
 
 def _fecha_apertura_inicial(
@@ -1248,9 +1325,13 @@ def _fecha_apertura_inicial(
     return min(ahora, cierre) if cierre is not None else ahora
 
 
-def _normalizar_fecha_ar(fecha: datetime | None) -> datetime | None:
-    fecha_utc = _normalizar_fecha_utc(fecha)
-    return fecha_utc.astimezone(TZ_AR) if fecha_utc is not None else None
+def _normalizar_fecha_ar(fecha: datetime | str | None) -> datetime | None:
+    dt = _parsear_fecha_flexible(fecha)
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=TZ_AR)
+    return dt.astimezone(TZ_AR)
 
 
 def _cierre_efectivo_ar(
@@ -1441,7 +1522,10 @@ def eliminar_partido_admin(partido_id: int) -> int:
 def _guardar_pronosticos_en_lote(
     username: str,
     valores: dict[int, tuple[int, int]],
+    ahora_ar: datetime | None = None,
 ) -> tuple[int, int]:
+    ahora = _normalizar_fecha_ar(ahora_ar or datetime.now(TZ_AR))
+
     def guardar(cur: PostgresCursor) -> tuple[int, int]:
         ids = sorted(valores)
         if not ids:
@@ -1474,7 +1558,7 @@ def _guardar_pronosticos_en_lote(
                 gol_local,
                 gol_visitante,
                 fecha_cierre,
-                datetime.now(TZ_AR),
+                ahora,
                 fecha_apertura,
             ):
                 omitidos += 1
@@ -1602,6 +1686,19 @@ def render_sidebar(username: str) -> None:
             except ValueError:
                 pass
 
+        # Sincronización automática de marcadores (GitHub Actions + fallback manual).
+        if ultima_str := leer_meta("last_score_sync_utc"):
+            try:
+                dt_ar = datetime.fromisoformat(ultima_str).astimezone(TZ_AR)
+                st.caption(f"Último sync de marcadores: {dt_ar:%d/%m %H:%M} ART")
+            except ValueError:
+                pass
+        status_score = leer_meta("last_score_sync_status")
+        if status_score and status_score != "ok":
+            st.caption("⚠️ El último sync automático de marcadores falló; usá "
+                       "«Actualizar partidos» en Administración si faltan resultados.",
+                       icon=":material/sports_soccer:")
+
         if username.lower() == ADMIN_USERNAME.lower():
             if st.button("🔄 Forzar actualización API-Football", key="btn_admin_sync", width="stretch"):
                 try:
@@ -1633,6 +1730,35 @@ def render_sidebar(username: str) -> None:
                 except Exception as e:
                     st.warning(f"No se pudo sincronizar con Flashscore: {e}")
 
+            if st.button("🔄 Actualizar marcadores (TheSportsDB)", key="btn_admin_sync_scores", width="stretch"):
+                try:
+                    with st.spinner("Actualizando marcadores finales desde TheSportsDB..."):
+                        ruta_sync = os.path.join(
+                            os.path.dirname(os.path.abspath(__file__)), "scripts", "sync_scores.py"
+                        )
+                        spec = importlib.util.spec_from_file_location("sync_scores", ruta_sync)
+                        mod = importlib.util.module_from_spec(spec)
+                        spec.loader.exec_module(mod)
+                        conn = _nueva_conexion()
+                        try:
+                            resumen = mod.sincronizar(conn, dry_run=False)
+                        finally:
+                            conn.close()
+                    st.success(
+                        f"⚽ {resumen['actualizados']} actualizado(s) · "
+                        f"{resumen['sin_cambios']} sin cambios · "
+                        f"{resumen['not_found']} no encontrado(s) · "
+                        f"{resumen['no_score']} sin score · "
+                        f"{resumen['errores']} error(es)."
+                    )
+                    if resumen["detalle"]:
+                        with st.expander("Detalle del sync de marcadores (TheSportsDB)"):
+                            for linea in resumen["detalle"]:
+                                st.caption(linea)
+                    st.rerun()
+                except Exception as e:
+                    st.warning(f"No se pudieron actualizar los marcadores: {e}")
+
         stats = leer_df("SELECT estado, COUNT(*) AS cantidad FROM partidos GROUP BY estado")
         conteo = dict(zip(stats["estado"], stats["cantidad"])) if not stats.empty else {}
         c1, c2, c3 = st.columns(3)
@@ -1641,31 +1767,93 @@ def render_sidebar(username: str) -> None:
         c3.metric("🏆 Jugados", int(conteo.get("finalizado", 0)))
 
 
+# ---------------------------------------------------------------------------
+# Pestaña Mis Pronósticos (abiertos editables + cerrados solo lectura)
+# ---------------------------------------------------------------------------
+def _partido_a_pronostico_previo(partido: object) -> tuple[int, int] | None:
+    pred_local = getattr(partido, "pred_local", None)
+    pred_visitante = getattr(partido, "pred_visitante", None)
+    if pd.isna(pred_local) or pd.isna(pred_visitante):
+        return None
+    return int(pred_local), int(pred_visitante)
+
+
+def _render_partido_cerrado_solo_lectura(partido: object, ahora_ar: datetime) -> None:
+    estado_visible = _estado_visible_partido(
+        str(partido.estado),
+        partido.fecha_apertura,
+        partido.fecha_cierre,
+        ahora_ar,
+    )
+    gl_real = getattr(partido, "gol_local_real", None)
+    gv_real = getattr(partido, "gol_visitante_real", None)
+    resultado_txt = ""
+    if not pd.isna(gl_real) and not pd.isna(gv_real):
+        resultado_txt = f" · Resultado: {int(gl_real)} - {int(gv_real)}"
+
+    pronostico = _partido_a_pronostico_previo(partido)
+    if pronostico is not None:
+        pred_html = (
+            f'<div class="match-pred-badge">'
+            f'🎯 Tu pronóstico: {pronostico[0]} - {pronostico[1]}'
+            f'</div>'
+        )
+    else:
+        pred_html = '<div class="match-pred-empty">Sin pronóstico cargado</div>'
+
+    with st.container(border=True, key=f"card_cerrado_{partido.id}"):
+        st.html(
+            f'<div class="match-date-badge">'
+            f'🔒 {html.escape(str(partido.fecha_matchday))} · '
+            f'{html.escape(estado_visible.upper())}{html.escape(resultado_txt)}'
+            f'</div>'
+        )
+        c1, c2, c3 = st.columns([4, 1, 4], vertical_alignment="center")
+        c1.html(f'<div class="match-team-home">{html.escape(str(partido.equipo_local))}</div>')
+        c2.html('<div class="match-vs">VS</div>')
+        c3.html(f'<div class="match-team-away">{html.escape(str(partido.equipo_visitante))}</div>')
+        st.html(pred_html)
+
+
 def tab_mis_pronosticos(username: str) -> None:
-    pendientes = leer_df(
+    partidos_df = leer_df(
         """
-        SELECT id, fecha_matchday, fecha_apertura, fecha_cierre, fecha_inicio_utc,
-               equipo_local, equipo_visitante
-        FROM partidos
-        WHERE estado = 'pendiente'
-          AND gol_local_real IS NULL
-          AND gol_visitante_real IS NULL
-        ORDER BY COALESCE(fecha_cierre, fecha_inicio_utc) ASC NULLS LAST, id
-        """
+        SELECT
+            p.id,
+            p.fecha_matchday,
+            p.fecha_apertura,
+            p.fecha_cierre,
+            p.fecha_inicio_utc,
+            p.equipo_local,
+            p.equipo_visitante,
+            p.gol_local_real,
+            p.gol_visitante_real,
+            p.estado,
+            pr.pred_local,
+            pr.pred_visitante
+        FROM partidos p
+        LEFT JOIN pronosticos pr
+          ON pr.partido_id = p.id
+         AND pr.username = %s
+        ORDER BY COALESCE(p.fecha_cierre, p.fecha_inicio_utc) ASC NULLS LAST, p.id
+        """,
+        (username,),
     )
 
-    # Separar entre abiertos (se puede pronosticar) y cerrados (ya empezó o pasó el cierre).
+    # Separar entre abiertos (se puede pronosticar) y cerrados (solo lectura).
     abiertos = []
     cerrados = []
     ahora_ar = datetime.now(TZ_AR)
-    for p in pendientes.itertuples():
+    for p in partidos_df.itertuples(index=False):
+        gol_local_real = None if pd.isna(p.gol_local_real) else int(p.gol_local_real)
+        gol_visitante_real = None if pd.isna(p.gol_visitante_real) else int(p.gol_visitante_real)
         if _partido_admite_pronostico(
-            "pendiente",
-            None,
-            None,
-            getattr(p, "fecha_cierre", None),
+            str(p.estado),
+            gol_local_real,
+            gol_visitante_real,
+            p.fecha_cierre,
             ahora_ar,
-            getattr(p, "fecha_apertura", None),
+            p.fecha_apertura,
         ):
             abiertos.append(p)
         else:
@@ -1674,85 +1862,77 @@ def tab_mis_pronosticos(username: str) -> None:
     if not abiertos and not cerrados:
         with st.container(border=True, key="card_sin_partidos"):
             st.info(
-                "No hay partidos pendientes en este momento. La app actualiza el fixture desde API-Football automáticamente cada 15 minutos.",
+                "No hay partidos cargados en este momento. La app actualiza el fixture desde API-Football automáticamente cada 15 minutos.",
                 icon=":material/sports_soccer:",
             )
         return
 
-    previos_df = leer_df(
-        "SELECT partido_id, pred_local, pred_visitante FROM pronosticos WHERE username = %s",
-        (username,),
-    )
-    previos = {
-        int(r.partido_id): (int(r.pred_local), int(r.pred_visitante))
-        for r in previos_df.itertuples()
-    }
-
     total_disponibles = len(abiertos) + len(cerrados)
     st.caption(
-        f"🎯 Cargá tu marcador para los **{len(abiertos)}** partido(s) abierto(s) "
-        f"de {total_disponibles} pendiente(s)."
+        f"🎯 **{len(abiertos)}** partido(s) abierto(s) para pronosticar · "
+        f"**{len(cerrados)}** cerrado(s) en solo lectura (total: {total_disponibles})."
     )
 
-    if cerrados:
-        with st.container(border=True, key="card_cerrados"):
-            st.caption("⏱️ Partidos ya cerrados (no se pueden editar):")
-            for p in cerrados:
-                st.html(
-                    f'<div class="match-date-badge">'
-                    f'🔒 {html.escape(str(p.fecha_matchday))} — '
-                    f'{html.escape(str(p.equipo_local))} vs {html.escape(str(p.equipo_visitante))}'
-                    f'</div>'
+    if abiertos:
+        with st.container(key="form_pronosticos_box"):
+            with st.form("form_pronosticos"):
+                for p in abiertos:
+                    prev = _partido_a_pronostico_previo(p)
+                    gl_prev, gv_prev = prev if prev is not None else (0, 0)
+                    with st.container(border=True, key=f"card_match_{p.id}"):
+                        st.html(f'<div class="match-date-badge">🥅 {html.escape(str(p.fecha_matchday))}</div>')
+                        c1, c2, c3, c4, c5 = st.columns([3, 1.6, 0.8, 1.6, 3], vertical_alignment="center")
+                        c1.html(f'<div class="match-team-home">{html.escape(str(p.equipo_local))}</div>')
+                        c2.number_input(
+                            f"Goles local {p.id}",
+                            min_value=0,
+                            max_value=MAX_GOLES,
+                            value=gl_prev,
+                            step=1,
+                            key=f"pl_{p.id}",
+                            label_visibility="collapsed",
+                        )
+                        c3.html('<div class="match-vs">VS</div>')
+                        c4.number_input(
+                            f"Goles visitante {p.id}",
+                            min_value=0,
+                            max_value=MAX_GOLES,
+                            value=gv_prev,
+                            step=1,
+                            key=f"pv_{p.id}",
+                            label_visibility="collapsed",
+                        )
+                        c5.html(f'<div class="match-team-away">{html.escape(str(p.equipo_visitante))}</div>')
+
+                guardar = st.form_submit_button("⚽ Guardar mis pronósticos", width="stretch")
+
+        if guardar:
+            valores = {
+                int(p.id): (
+                    int(st.session_state[f"pl_{p.id}"]),
+                    int(st.session_state[f"pv_{p.id}"]),
                 )
+                for p in abiertos
+            }
+            guardados, omitidos = _guardar_pronosticos_en_lote(username, valores)
 
-    with st.container(key="form_pronosticos_box"):
-        with st.form("form_pronosticos"):
-            for p in abiertos:
-                gl_prev, gv_prev = previos.get(int(p.id), (0, 0))
-                with st.container(border=True, key=f"card_match_{p.id}"):
-                    st.html(f'<div class="match-date-badge">🥅 {html.escape(str(p.fecha_matchday))}</div>')
-                    c1, c2, c3, c4, c5 = st.columns([3, 1.6, 0.8, 1.6, 3], vertical_alignment="center")
-                    c1.html(f'<div class="match-team-home">{html.escape(str(p.equipo_local))}</div>')
-                    c2.number_input(
-                        f"Goles local {p.id}",
-                        min_value=0,
-                        max_value=MAX_GOLES,
-                        value=gl_prev,
-                        step=1,
-                        key=f"pl_{p.id}",
-                        label_visibility="collapsed",
-                    )
-                    c3.html('<div class="match-vs">VS</div>')
-                    c4.number_input(
-                        f"Goles visitante {p.id}",
-                        min_value=0,
-                        max_value=MAX_GOLES,
-                        value=gv_prev,
-                        step=1,
-                        key=f"pv_{p.id}",
-                        label_visibility="collapsed",
-                    )
-                    c5.html(f'<div class="match-team-away">{html.escape(str(p.equipo_visitante))}</div>')
+            if omitidos:
+                st.warning(
+                    f"⚠️ Se guardaron {guardados} pronóstico(s). "
+                    f"{omitidos} se omitieron porque el partido cerró o cambió de estado."
+                )
+            else:
+                st.success(f"🔥 ¡Listo, **{username}**! Se guardaron {guardados} pronóstico(s).")
+    else:
+        st.info(
+            "No hay partidos abiertos para pronosticar en este momento.",
+            icon=":material/lock:",
+        )
 
-            guardar = st.form_submit_button("⚽ Guardar mis pronósticos", width="stretch")
-
-    if guardar:
-        valores = {
-            int(p.id): (
-                int(st.session_state[f"pl_{p.id}"]),
-                int(st.session_state[f"pv_{p.id}"]),
-            )
-            for p in abiertos
-        }
-        guardados, omitidos = _guardar_pronosticos_en_lote(username, valores)
-
-        if omitidos:
-            st.warning(
-                f"⚠️ Se guardaron {guardados} pronóstico(s). "
-                f"{omitidos} se omitieron porque el partido cerró o cambió de estado."
-            )
-        else:
-            st.success(f"🔥 ¡Listo, **{username}**! Se guardaron {guardados} pronóstico(s).")
+    if cerrados:
+        st.caption("⏱️ Partidos ya cerrados (solo lectura, no se pueden editar):")
+        for p in cerrados:
+            _render_partido_cerrado_solo_lectura(p, ahora_ar)
 
 
 def _admin_fecha_hora_input(
@@ -2153,12 +2333,19 @@ def tab_tabla_posiciones() -> None:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
+@st.cache_resource
+def _asegurar_db_inicializada() -> bool:
+    """Ejecuta esquema, migraciones y datos de ejemplo una sola vez por proceso."""
+    inicializar_db()
+    cargar_partidos_ejemplo()
+    return True
+
+
 def main() -> None:
     aplicar_estilos_futboleros()
     render_header()
     validar_database_url()
-    inicializar_db()
-    cargar_partidos_ejemplo()
+    _asegurar_db_inicializada()
 
     if not st.session_state.get("logged_in"):
         pantalla_auth()

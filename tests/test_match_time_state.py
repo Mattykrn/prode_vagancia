@@ -327,6 +327,126 @@ class MatchTimeAndStateTests(unittest.TestCase):
             )
         )
 
+    def test_naive_and_string_timestamps_normalize_to_art_without_crashing(self):
+        ahora_naive_art = datetime(2026, 12, 18, 17, 0)
+        apertura_naive_art = datetime(2026, 12, 18, 12, 0)
+        cierre_utc_iso = "2026-12-18T21:00:00Z"  # 18:00 ART
+
+        self.assertEqual(
+            app._normalizar_fecha_ar(ahora_naive_art),
+            datetime(2026, 12, 18, 17, 0, tzinfo=app.TZ_AR),
+        )
+        self.assertTrue(
+            app._partido_admite_pronostico(
+                "pendiente",
+                None,
+                None,
+                cierre_utc_iso,
+                ahora_naive_art,
+                apertura_naive_art,
+            )
+        )
+        self.assertFalse(
+            app._partido_admite_pronostico(
+                "pendiente",
+                None,
+                None,
+                cierre_utc_iso,
+                datetime(2026, 12, 18, 18, 0),  # 18:00 ART exacto -> cerrado
+                apertura_naive_art,
+            )
+        )
+
+    def test_weekend_13_matches_split_open_and_closed_readonly_and_block_backend_writes(self):
+        import pandas as pd
+
+        ahora_ar = datetime(2026, 12, 19, 15, 0, tzinfo=app.TZ_AR)
+        apertura_utc = (ahora_ar - timedelta(days=2)).astimezone(timezone.utc)
+
+        filas = []
+        # 5 partidos cerrados (2 con pronóstico, 1 sin pronóstico, 1 en_juego, 1 finalizado)
+        for idx in range(1, 6):
+            cierre_utc = (ahora_ar - timedelta(hours=idx)).astimezone(timezone.utc)
+            estado = "en_juego" if idx == 4 else ("finalizado" if idx == 5 else "pendiente")
+            gl_real = 2 if idx == 5 else None
+            gv_real = 0 if idx == 5 else None
+            pred_l = 2 if idx in (1, 4, 5) else float("nan")
+            pred_v = 1 if idx in (1, 4, 5) else float("nan")
+            filas.append(
+                {
+                    "id": idx,
+                    "fecha_matchday": f"Liga Argentina · Finde {idx}",
+                    "fecha_apertura": apertura_utc,
+                    "fecha_cierre": cierre_utc,
+                    "fecha_inicio_utc": cierre_utc,
+                    "equipo_local": f"Local {idx}",
+                    "equipo_visitante": f"Visitante {idx}",
+                    "gol_local_real": gl_real,
+                    "gol_visitante_real": gv_real,
+                    "estado": estado,
+                    "pred_local": pred_l,
+                    "pred_visitante": pred_v,
+                }
+            )
+        # 8 partidos abiertos
+        for idx in range(6, 14):
+            cierre_utc = (ahora_ar + timedelta(hours=idx)).astimezone(timezone.utc)
+            filas.append(
+                {
+                    "id": idx,
+                    "fecha_matchday": f"Liga Argentina · Finde {idx}",
+                    "fecha_apertura": apertura_utc,
+                    "fecha_cierre": cierre_utc,
+                    "fecha_inicio_utc": cierre_utc,
+                    "equipo_local": f"Local {idx}",
+                    "equipo_visitante": f"Visitante {idx}",
+                    "gol_local_real": None,
+                    "gol_visitante_real": None,
+                    "estado": "pendiente",
+                    "pred_local": 1 if idx == 6 else float("nan"),
+                    "pred_visitante": 0 if idx == 6 else float("nan"),
+                }
+            )
+
+        df = pd.DataFrame(filas)
+        self.assertEqual(len(df), 13)
+
+        abiertos = []
+        cerrados = []
+        for p in df.itertuples(index=False):
+            gl_real = None if pd.isna(p.gol_local_real) else int(p.gol_local_real)
+            gv_real = None if pd.isna(p.gol_visitante_real) else int(p.gol_visitante_real)
+            if app._partido_admite_pronostico(
+                str(p.estado),
+                gl_real,
+                gv_real,
+                p.fecha_cierre,
+                ahora_ar,
+                p.fecha_apertura,
+            ):
+                abiertos.append(p)
+            else:
+                cerrados.append(p)
+
+        self.assertEqual(len(abiertos), 8)
+        self.assertEqual(len(cerrados), 5)
+        self.assertEqual(app._partido_a_pronostico_previo(cerrados[0]), (2, 1))
+        self.assertIsNone(app._partido_a_pronostico_previo(cerrados[1]))
+
+        # Backend: intentar guardar sobre un partido cerrado debe omitirse sin escribir
+        cursor = Mock()
+        cursor.fetchall.return_value = [
+            (1, "pendiente", None, None, apertura_utc, (ahora_ar - timedelta(hours=1)).astimezone(timezone.utc))
+        ]
+        with patch.object(
+            app, "execute_transaction", side_effect=lambda operation: operation(cursor)
+        ):
+            guardados, omitidos = app._guardar_pronosticos_en_lote(
+                "MatiDevPy", {1: (3, 0)}, ahora_ar=ahora_ar
+            )
+
+        self.assertEqual((guardados, omitidos), (0, 1))
+
 
 if __name__ == "__main__":
     unittest.main()

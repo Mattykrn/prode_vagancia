@@ -81,6 +81,14 @@ class FlashscoreScraperTests(unittest.TestCase):
         self.assertEqual(stats["total_valido"], 0)
         self.assertIn("Encontrados: 0", stats["diagnostico"])
 
+    def test_flashscore_id_stays_within_postgres_signed_bigint_range(self):
+        pg_bigint_max = (1 << 63) - 1
+        # Probar varias claves (incluyendo hashes cuyo primer bit es 1)
+        for i in range(50):
+            pid = app._clave_flashscore_a_id(f"fs__clave_prueba_{i}")
+            self.assertGreaterEqual(pid, app.FLASHSCORE_ID_OFFSET)
+            self.assertLessEqual(pid, pg_bigint_max)
+
     def test_automatic_flashscore_sync_is_disabled_by_default(self):
         with (
             patch.object(app, "FLASHSCORE_AUTO_SYNC", False),

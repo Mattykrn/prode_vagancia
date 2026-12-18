@@ -1,0 +1,27 @@
+name: Sync de marcadores finales (TheSportsDB)
+
+on:
+  schedule:
+    # Cada 15 minutos, los 7 días de la semana (cubre fines de semana y entre semana).
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      - name: Ejecutar sincronización de marcadores (TheSportsDB)
+        run: python scripts/sync_scores.py
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
