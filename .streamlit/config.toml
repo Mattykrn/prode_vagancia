@@ -20,3 +20,6 @@ textColor = "#f4f7f2"
 borderColor = "#2a4d2c"
 primaryColor = "#2d5a27"
 linkColor = "#d4af37"
+
+[server]
+enableStaticServing = true

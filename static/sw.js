@@ -5,10 +5,10 @@
 
 const CACHE_NAME = "prode-vagancia-static-v1";
 const STATIC_ASSETS = [
-  "/static/manifest.json",
-  "/static/icon-192.png",
-  "/static/icon-512.png",
-  "/static/apple-touch-icon.png"
+  "/app/static/manifest.json",
+  "/app/static/icon-192.png",
+  "/app/static/icon-512.png",
+  "/app/static/apple-touch-icon.png"
 ];
 
 // Ruta de instalar: cachea únicamente los assets estáticos listados.

@@ -104,12 +104,12 @@ def aplicar_estilos_futboleros() -> None:
     st.html(
         """
         <!-- PWA: meta tags y manifest -->
-        <link rel="manifest" href="/static/manifest.json">
+        <link rel="manifest" href="/app/static/manifest.json">
         <meta name="theme-color" content="#2d5a27">
         <meta name="apple-mobile-web-app-capable" content="yes">
         <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
         <meta name="apple-mobile-web-app-title" content="Prode Vagancia">
-        <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
+        <link rel="apple-touch-icon" href="/app/static/apple-touch-icon.png">
         <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
         <style>
         html, body {
@@ -299,7 +299,7 @@ def aplicar_estilos_futboleros() -> None:
                 return;
             }
             window.addEventListener("load", function () {
-                navigator.serviceWorker.register("/static/sw.js")
+                navigator.serviceWorker.register("/app/static/sw.js")
                     .then(function (registration) {
                         // console.log("SW registrado:", registration.scope);
                     })
