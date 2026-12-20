@@ -17,3 +17,11 @@ prode.db
 *.db
 *.db-journal
 *.log
+
+# Exports containing user and prediction data
+/bd/
+
+# New frontend and API build artifacts
+/frontend/node_modules/
+/frontend/dist/
+/.venv-api/

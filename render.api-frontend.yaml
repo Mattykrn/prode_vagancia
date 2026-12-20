@@ -1,0 +1,44 @@
+# Blueprint separado para la API (FastAPI) y el frontend nuevo (Vite).
+# No reemplaza render.yaml ni modifica el servicio Streamlit prode-vagancia.
+#
+# En Render Dashboard: New > Blueprint, elegir este repo, rama main y
+# Blueprint Path: render.api-frontend.yaml.
+# Las variables con sync: false se piden una vez al crear el Blueprint.
+#
+# URLs esperadas (si Render asigna otro sufijo, actualizar las variables):
+# - API:      https://prode-vagancia-api.onrender.com
+# - Frontend: https://prode-vagancia-web.onrender.com
+
+services:
+  - type: web
+    name: prode-vagancia-api
+    runtime: python
+    plan: free
+    branch: main
+    buildCommand: pip install -r api/requirements.txt
+    startCommand: uvicorn api.main:app --host 0.0.0.0 --port $PORT --proxy-headers
+    healthCheckPath: /api/health
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.11.9
+      - key: API_SESSION_SECRET
+        generateValue: true
+      - key: FRONTEND_ORIGINS
+        sync: false # Ej.: https://prode-vagancia-web.onrender.com
+      - key: DATABASE_URL
+        sync: false # Usar la connection string del Pooler IPv4 de Supabase
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: GROUP_CODE
+        sync: false
+
+  - type: web
+    name: prode-vagancia-web
+    runtime: static
+    branch: main
+    rootDir: frontend
+    buildCommand: npm ci && npm run build
+    staticPublishPath: ./dist
+    envVars:
+      - key: VITE_API_BASE_URL
+        sync: false # Ej.: https://prode-vagancia-api.onrender.com (sin barra final)
