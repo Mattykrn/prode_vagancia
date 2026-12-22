@@ -54,6 +54,9 @@ services:
     # vuelven a ser cross-site (cookies SameSite=None sujetas a bloqueo).
     headers:
       - path: /site.webmanifest
+        name: Content-Type
+        value: application/manifest+json; charset=utf-8
+      - path: /site.webmanifest
         name: Cache-Control
         value: public, max-age=0, must-revalidate
       - path: /sw.js
