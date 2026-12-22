@@ -1,3 +1,4 @@
+import { groupMatchesForDisplay } from "../lib/match";
 import type { Match } from "../types";
 import { MatchCard } from "./MatchCard";
 
@@ -12,7 +13,7 @@ function FixtureSkeleton() {
     <section className="panel view-enter">
       <p className="section-kicker">Fixture</p>
       <h2 className="section-title">Partidos</h2>
-      <div aria-busy="true" aria-label="Cargando partidos" className="mt-5 grid gap-3 sm:grid-cols-2" role="status">
+      <div aria-busy="true" aria-label="Cargando partidos" className="mt-5 grid gap-3 md:grid-cols-2" role="status">
         {Array.from({ length: 4 }).map((_, index) => (
           <div className="match-card" key={index}>
             <div className="skeleton h-3 w-24" />
@@ -30,8 +31,7 @@ function FixtureSkeleton() {
 }
 
 export function Fixture({ matches, currentUsername, loading }: FixtureProps) {
-  const finished = matches.filter((match) => match.estado === "finalizado");
-  const pending = matches.filter((match) => match.estado !== "finalizado");
+  const groups = groupMatchesForDisplay(matches);
 
   if (loading && matches.length === 0) {
     return <FixtureSkeleton />;
@@ -39,60 +39,63 @@ export function Fixture({ matches, currentUsername, loading }: FixtureProps) {
 
   return (
     <div className="view-enter space-y-6">
-      <section className="panel">
-        <div className="section-head">
-          <div>
-            <p className="section-kicker">Marcadores oficiales</p>
-            <h2 className="section-title">Finalizados</h2>
-          </div>
-          <span className="badge badge-final">{finished.length}</span>
-        </div>
-        <p className="mt-2 text-xs text-slate-400">
-          Los marcadores corresponden a los{" "}
-          <strong className="text-amber-200">90&apos; reglamentarios</strong>{" "}
-          (sin prórroga ni penales).
-        </p>
-        {finished.length ? (
-          <div className="mt-4 grid gap-3 sm:grid-cols-2">
-            {finished.map((match) => (
-              <MatchCard
-                currentUsername={currentUsername}
-                key={match.id}
-                match={match}
-              />
-            ))}
-          </div>
-        ) : (
-          <p className="empty-state mt-4">Todavía no hay partidos finalizados.</p>
-        )}
-      </section>
+      {groups.length ? (
+        groups.map((group) => {
+          const hasVoided = group.matches.some(
+            (match) => match.estado === "anulado",
+          );
+          const kicker =
+            group.priority === 0
+              ? "Próximos y en curso"
+              : group.priority === 1
+                ? "En juego"
+                : hasVoided
+                  ? "Resultados y anulados"
+                  : "Marcadores oficiales";
+          const badgeClass =
+            group.priority === 0
+              ? "badge-pending"
+              : group.priority === 1
+                ? "badge-live"
+                : "badge-final";
 
-      <section className="panel">
-        <div className="section-head">
-          <div>
-            <p className="section-kicker">Próximos y en curso</p>
-            <h2 className="section-title">Pendientes</h2>
-          </div>
-          <span className="badge badge-pending">{pending.length}</span>
-        </div>
-        <p className="mt-2 text-xs text-slate-400">
-          Cuando el partido cierra, los pronósticos de todos se habilitan para
-          verlos acá.
-        </p>
-        {pending.length ? (
-          <div className="mt-4 grid gap-3 sm:grid-cols-2">
-            {pending.map((match) => (
-              <MatchCard
-                currentUsername={currentUsername}
-                key={match.id}
-                match={match}
-              />
-            ))}
-          </div>
-        ) : (
-          <p className="empty-state mt-4">No hay partidos pendientes cargados.</p>
-        )}
-      </section>
+          return (
+            <section className="panel" key={group.matchday}>
+              <div className="section-head">
+                <div>
+                  <p className="section-kicker">{kicker}</p>
+                  <h2 className="section-title">{group.matchday}</h2>
+                </div>
+                <span className={`badge ${badgeClass}`}>
+                  {group.matches.length}
+                </span>
+              </div>
+              {group.priority === 2 && (
+                <p className="mt-2 text-xs text-slate-400">
+                  Los marcadores corresponden a los{" "}
+                  <strong className="text-amber-200">
+                    90&apos; reglamentarios
+                  </strong>{" "}
+                  (sin prórroga ni penales).
+                </p>
+              )}
+              <div className="mt-4 grid gap-3 md:grid-cols-2">
+                {group.matches.map((match) => (
+                  <MatchCard
+                    currentUsername={currentUsername}
+                    key={match.id}
+                    match={match}
+                  />
+                ))}
+              </div>
+            </section>
+          );
+        })
+      ) : (
+        <section className="panel">
+          <p className="empty-state">No hay partidos cargados.</p>
+        </section>
+      )}
     </div>
   );
 }

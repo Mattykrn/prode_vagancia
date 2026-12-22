@@ -15,6 +15,7 @@ import {
   TrophyIcon,
 } from "./components/icons";
 import type { Match, Standing } from "./types";
+import { groupMatchesForDisplay } from "./lib/match";
 
 type View = "ranking" | "fixture" | "pronosticos";
 type AuthMode = "login" | "register";
@@ -244,15 +245,7 @@ function App() {
     }
   }
 
-  const { openMatches, lockedMatches } = useMemo(() => {
-    const open: Match[] = [];
-    const locked: Match[] = [];
-    for (const match of matches) {
-      if (match.permite_pronosticar) open.push(match);
-      else locked.push(match);
-    }
-    return { openMatches: open, lockedMatches: locked };
-  }, [matches]);
+  const matchGroups = useMemo(() => groupMatchesForDisplay(matches), [matches]);
 
   if (booting) {
     return (
@@ -381,64 +374,50 @@ function App() {
               </p>
 
               <div className="mt-5 space-y-6">
-                <div>
-                  <div className="mb-2 flex items-center justify-between gap-2">
-                    <h3 className="text-xs font-extrabold uppercase tracking-[0.16em] text-emerald-300">
-                      Abiertos
-                    </h3>
-                    <span className="badge badge-open">{openMatches.length}</span>
+                {matchGroups.length ? (
+                  matchGroups.map((group) => (
+                    <div key={group.matchday}>
+                      <div className="mb-2 flex items-center justify-between gap-2">
+                        <h3 className="text-xs font-extrabold uppercase tracking-[0.16em] text-emerald-300">
+                          {group.matchday}
+                        </h3>
+                        <span
+                          className={`badge ${
+                            group.priority === 0
+                              ? "badge-pending"
+                              : group.priority === 1
+                                ? "badge-live"
+                                : "badge-closed"
+                          }`}
+                        >
+                          {group.matches.length}
+                        </span>
+                      </div>
+                      <div className="grid gap-3 md:grid-cols-2">
+                        {group.matches.map((match) => (
+                          <PredictionEntry
+                            currentUsername={username}
+                            key={match.id}
+                            match={match}
+                            onNotify={notify}
+                            onSaved={refresh}
+                          />
+                        ))}
+                      </div>
+                    </div>
+                  ))
+                ) : refreshing ? (
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {Array.from({ length: 2 }).map((_, index) => (
+                      <div className="match-card" key={index}>
+                        <div className="skeleton h-3 w-24" />
+                        <div className="mt-3 skeleton h-4 w-3/4" />
+                        <div className="mt-4 skeleton h-14 w-full" />
+                      </div>
+                    ))}
                   </div>
-                  {refreshing && matches.length === 0 ? (
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      {Array.from({ length: 2 }).map((_, index) => (
-                        <div className="match-card" key={index}>
-                          <div className="skeleton h-3 w-24" />
-                          <div className="mt-3 skeleton h-4 w-3/4" />
-                          <div className="mt-4 skeleton h-14 w-full" />
-                        </div>
-                      ))}
-                    </div>
-                  ) : openMatches.length ? (
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      {openMatches.map((match) => (
-                        <PredictionEntry
-                          currentUsername={username}
-                          key={match.id}
-                          match={match}
-                          onNotify={notify}
-                          onSaved={refresh}
-                        />
-                      ))}
-                    </div>
-                  ) : (
-                    <p className="empty-state">
-                      No hay partidos abiertos para pronosticar ahora.
-                    </p>
-                  )}
-                </div>
-
-                {lockedMatches.length > 0 && (
-                  <div>
-                    <div className="mb-2 flex items-center justify-between gap-2">
-                      <h3 className="text-xs font-extrabold uppercase tracking-[0.16em] text-slate-400">
-                        Cerrados
-                      </h3>
-                      <span className="badge badge-closed">
-                        {lockedMatches.length}
-                      </span>
-                    </div>
-                    <div className="grid gap-3 sm:grid-cols-2">
-                      {lockedMatches.map((match) => (
-                        <PredictionEntry
-                          currentUsername={username}
-                          key={match.id}
-                          match={match}
-                          onNotify={notify}
-                          onSaved={refresh}
-                        />
-                      ))}
-                    </div>
-                  </div>
+                ) : (
+                  <p className="empty-state">No hay partidos cargados.</p>
                 )}
               </div>
             </section>

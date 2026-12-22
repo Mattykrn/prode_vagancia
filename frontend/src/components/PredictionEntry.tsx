@@ -127,7 +127,7 @@ export function PredictionEntry({
           <p className="text-[11px] font-bold uppercase tracking-[0.16em] text-emerald-300">
             {match.fecha_matchday}
           </p>
-          <h3 className="mt-1 text-sm font-bold text-white">
+          <h3 className="mt-1 break-words text-sm font-bold text-white">
             {match.equipo_local} <span className="text-slate-500">vs</span>{" "}
             {match.equipo_visitante}
           </h3>
@@ -146,7 +146,7 @@ export function PredictionEntry({
       </div>
 
       <form className="mt-4" onSubmit={submit}>
-        <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
           <div>
             <label className="field-label mb-1.5" htmlFor={homeId}>
               {match.equipo_local}

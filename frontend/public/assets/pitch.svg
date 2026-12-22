@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 800" preserveAspectRatio="xMidYMid slice" role="img" aria-label="Césped de cancha de fútbol">
+  <defs>
+    <pattern id="cut-grass" width="160" height="800" patternUnits="userSpaceOnUse">
+      <rect width="160" height="800" fill="#0a2416" />
+      <rect x="80" width="80" height="800" fill="#0d2f1c" />
+    </pattern>
+    <radialGradient id="pitch-light" cx="50%" cy="0%" r="75%">
+      <stop offset="0" stop-color="#34d399" stop-opacity="0.14" />
+      <stop offset="1" stop-color="#34d399" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+  <rect width="1200" height="800" fill="url(#cut-grass)" />
+  <rect width="1200" height="800" fill="url(#pitch-light)" />
+  <g fill="none" stroke="#e8f3ec" stroke-opacity="0.07" stroke-width="4">
+    <rect x="60" y="40" width="1080" height="720" rx="4" />
+    <line x1="600" y1="40" x2="600" y2="760" />
+    <circle cx="600" cy="400" r="120" />
+    <circle cx="600" cy="400" r="5" fill="#e8f3ec" fill-opacity="0.07" />
+    <rect x="60" y="220" width="180" height="360" />
+    <rect x="960" y="220" width="180" height="360" />
+    <rect x="60" y="310" width="80" height="180" />
+    <rect x="1060" y="310" width="80" height="180" />
+  </g>
+</svg>
