@@ -52,3 +52,28 @@ services:
     # No definir VITE_API_BASE_URL: el cliente usa /api por defecto (same-origin).
     # Si se define con la URL de la API, las llamadas van directo a la API y
     # vuelven a ser cross-site (cookies SameSite=None sujetas a bloqueo).
+    headers:
+      - path: /site.webmanifest
+        name: Cache-Control
+        value: public, max-age=0, must-revalidate
+      - path: /sw.js
+        name: Cache-Control
+        value: no-cache
+      - path: /icon-192.png
+        name: Cache-Control
+        value: public, max-age=0, must-revalidate
+      - path: /icon-512.png
+        name: Cache-Control
+        value: public, max-age=0, must-revalidate
+      - path: /icon-512-maskable.png
+        name: Cache-Control
+        value: public, max-age=0, must-revalidate
+      - path: /apple-touch-icon.png
+        name: Cache-Control
+        value: public, max-age=0, must-revalidate
+      - path: /favicon.ico
+        name: Cache-Control
+        value: public, max-age=0, must-revalidate
+      - path: /favicon.svg
+        name: Cache-Control
+        value: public, max-age=0, must-revalidate

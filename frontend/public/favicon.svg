@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512" role="img" aria-label="El Potrero Prode">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#103723"/>
+      <stop offset="0.55" stop-color="#071a11"/>
+      <stop offset="1" stop-color="#04100a"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="28%" r="68%">
+      <stop offset="0" stop-color="#34d399" stop-opacity="0.30"/>
+      <stop offset="0.6" stop-color="#34d399" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#34d399" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ball" x1="0.2" y1="0.1" x2="0.8" y2="0.95">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.55" stop-color="#e8f3ec"/>
+      <stop offset="1" stop-color="#b8d6c7"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#fde68a"/>
+      <stop offset="0.55" stop-color="#fbbf24"/>
+      <stop offset="1" stop-color="#d97706"/>
+    </linearGradient>
+  </defs>
+  <rect width="512" height="512" fill="url(#bg)"/>
+  <g opacity="0.075" fill="#6ee7b7">
+    <rect x="0" y="0" width="64" height="512"/>
+    <rect x="128" y="0" width="64" height="512"/>
+    <rect x="256" y="0" width="64" height="512"/>
+    <rect x="384" y="0" width="64" height="512"/>
+  </g>
+  <rect width="512" height="512" fill="url(#glow)"/>
+  <g fill="none" stroke="#e8f3ec" stroke-opacity="0.11" stroke-width="4">
+    <rect x="26" y="26" width="460" height="460"/>
+    <line x1="256" y1="26" x2="256" y2="486"/>
+    <circle cx="256" cy="256" r="96.00"/>
+  </g>
+  <circle cx="256" cy="264" r="175.00" fill="#020a06" opacity="0.45"/>
+  <circle cx="256" cy="256" r="175.00" fill="none" stroke="url(#gold)" stroke-width="10.00"/>
+  <circle cx="256" cy="256" r="160.00" fill="url(#ball)" stroke="#071a11" stroke-width="6.00"/>
+  <g fill="none" stroke="#0c2619" stroke-width="11.00" stroke-linecap="round">
+    <line x1="256.00" y1="200.00" x2="256.00" y2="109.00" />
+    <line x1="309.26" y1="238.70" x2="395.81" y2="210.57" />
+    <line x1="288.92" y1="301.30" x2="342.40" y2="374.93" />
+    <line x1="223.08" y1="301.30" x2="169.60" y2="374.93" />
+    <line x1="202.74" y1="238.70" x2="116.19" y2="210.57" />
+  </g>
+  <polygon points="256.00,200.00 309.26,238.70 288.92,301.30 223.08,301.30 202.74,238.70" fill="#0c2619" stroke="#0c2619" stroke-width="4.00" stroke-linejoin="round"/>
+  <path d="M238.00 226.00 V286.00 M238.00 232.00 H268.00 C287.00 232.00 287.00 270.00 268.00 270.00 H238.00" fill="none" stroke="#fbbf24" stroke-width="12.00" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
